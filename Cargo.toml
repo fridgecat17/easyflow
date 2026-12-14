@@ -1,0 +1,18 @@
+[package]
+name = "easyflow"
+version = "0.1.0"
+edition = "2021"
+description = "Edge-triggered Easy-Switch host switching for Logitech devices (no Logi Options+ needed)"
+
+[target.'cfg(windows)'.dependencies]
+hidapi = { version = "2", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+hidapi = { version = "2", default-features = false, features = ["macos-shared-device"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
