@@ -78,6 +78,18 @@ mod win {
         unsafe { FreeConsole() };
     }
 
+    /// 在后台启动一个监听进程；返回是否由本函数启动（false = 系统会自行启动）
+    pub fn start_now() -> Result<bool, String> {
+        use std::os::windows::process::CommandExt;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        std::process::Command::new(exe)
+            .args(["watch", "--hidden"])
+            .creation_flags(0x0000_0008 | 0x0800_0000) // DETACHED_PROCESS | CREATE_NO_WINDOW
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
     pub fn autostart(enable: bool) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         use std::process::Command;
@@ -176,6 +188,11 @@ mod mac {
     }
 
     pub fn hide_console() {}
+
+    /// launchctl load 已经会立刻启动
+    pub fn start_now() -> Result<bool, String> {
+        Ok(true)
+    }
 
     pub fn autostart(enable: bool) -> Result<(), String> {
         use std::process::Command;

@@ -11,6 +11,7 @@ const HELP: &str = "\
 easyflow - 贴屏幕边缘切换罗技 Easy-Switch 设备（不需要 Logi Options+）
 
 用法:
+  easyflow setup                   交互式向导：自动识别设备并生成配置（推荐首次使用）
   easyflow list                    列出支持 Easy-Switch 的设备及其当前通道
   easyflow switch <通道>           立即把所有设备切到指定通道（1/2/3）
   easyflow watch [--hidden]        监听光标，贴边就切换（--hidden：隐藏控制台窗口）
@@ -51,6 +52,7 @@ fn run() -> Result<(), String> {
     hidpp::VERBOSE.store(verbose, std::sync::atomic::Ordering::Relaxed);
     platform::init();
     match cmd.as_deref() {
+        Some("setup") => setup(verbose),
         Some("list") => list(verbose),
         Some("switch") => {
             let ch: u8 = positional
@@ -202,4 +204,80 @@ fn zone(cfg: &Config, x: i32, y: i32) -> Option<(Edge, u8)> {
         Edge::Top => y <= b.t + m,
         Edge::Bottom => y >= b.b - 1 - m,
     })
+}
+
+fn ask(prompt: &str) -> String {
+    use std::io::Write;
+    print!("{prompt}");
+    let _ = std::io::stdout().flush();
+    let mut s = String::new();
+    let _ = std::io::stdin().read_line(&mut s);
+    s.trim().to_lowercase()
+}
+
+/// 交互式向导：自动读出本机通道号，只问“对面电脑在哪一侧”
+fn setup(verbose: bool) -> Result<(), String> {
+    println!("== easyflow 配置向导 ==\n正在识别鼠标（请确认它现在连在这台电脑上）...");
+    let mut api = HidApi::new().map_err(|e| e.to_string())?;
+    let eps = hidpp::discover(&mut api, verbose);
+    let Some(ep) = eps.first() else {
+        return Err("没有找到支持 Easy-Switch 的罗技设备。请确认鼠标已连接到这台电脑，加 -v 可看详情".into());
+    };
+    let (me, n) = (ep.cur + 1, ep.nhosts);
+    println!("找到: {}（共 {n} 个通道）\n这台电脑 = 通道 {me}\n", ep.name);
+
+    let mut edges: Vec<(Edge, u8)> = Vec::new();
+    for ch in (1..=n).filter(|c| *c != me) {
+        loop {
+            let a = ask(&format!(
+                "通道 {ch} 的电脑在这台电脑屏幕的哪一侧？[l]左 [r]右 [t]上 [b]下 [回车]没有这台: "
+            ));
+            let edge = match a.as_str() {
+                "" => break,
+                "l" | "left" | "左" => Edge::Left,
+                "r" | "right" | "右" => Edge::Right,
+                "t" | "top" | "上" => Edge::Top,
+                "b" | "bottom" | "下" => Edge::Bottom,
+                _ => {
+                    println!("  请输入 l / r / t / b 或直接回车");
+                    continue;
+                }
+            };
+            if edges.iter().any(|(e, _)| *e == edge) {
+                println!("  这一侧已经分配给别的电脑了，换一侧");
+                continue;
+            }
+            edges.push((edge, ch));
+            break;
+        }
+    }
+    if edges.is_empty() {
+        return Err("没有设置任何一侧，已取消".into());
+    }
+
+    let mut text = format!("# 由 easyflow setup 生成。这台电脑 = 通道 {me}\n[edges]\n");
+    for (e, ch) in &edges {
+        text.push_str(&format!("{} = {ch}\n", e.name()));
+    }
+    let path = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("easyflow.toml");
+    if path.exists() {
+        let _ = std::fs::rename(&path, path.with_extension("toml.bak"));
+        println!("\n（旧配置已备份为 easyflow.toml.bak）");
+    }
+    std::fs::write(&path, &text).map_err(|e| e.to_string())?;
+    println!("\n已写入 {}\n{text}", path.display());
+
+    if ask("开机自动运行？[Y/n]: ") != "n" {
+        platform::autostart(true)?;
+        println!("已设置开机自启");
+        if platform::start_now()? {
+            println!("已在后台启动，现在就可以把光标推到屏幕边缘试试");
+        }
+    } else {
+        println!("之后手动运行: easyflow watch");
+    }
+    println!("\n另一台电脑上也运行一次 easyflow setup 即可。");
+    Ok(())
 }
