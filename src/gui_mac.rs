@@ -239,8 +239,12 @@ unsafe fn fill_menu(menu: Id, delegate: Id) {
     add("重新配置…", Some(c"reconfigure:"), false);
     let reverse = config::load(None).map(|c| c.reverse_scroll).unwrap_or(false);
     add("反转滚轮方向", Some(c"toggleScroll:"), reverse);
-    let force = config::load(None).map(|c| c.force_switch).unwrap_or(true);
-    add("对方没响应时，按住边缘强制切换", Some(c"toggleForce:"), force);
+    let cfg = config::load(None).ok();
+    let peer = cfg.as_ref().map(|c| c.peer_check).unwrap_or(false);
+    let force = cfg.as_ref().map(|c| c.force_switch).unwrap_or(true);
+    add("检查对方是否在线（睡眠 / 关机保护）", Some(c"togglePeer:"), peer);
+    // 没开在线检查时，“强制切换”没有意义：不挂动作，菜单项显示为灰色
+    add("对方没响应时，按住边缘强制切换", if peer { Some(c"toggleForce:") } else { None }, force);
     add("开机自动运行", Some(c"toggleAutostart:"), platform::autostart_enabled());
     separator();
     add("退出", Some(c"quit:"), false);
@@ -339,6 +343,15 @@ extern "C" fn on_toggle_force(this: Id, _cmd: Sel, _sender: Id) {
     unsafe { refresh(this) };
 }
 
+extern "C" fn on_toggle_peer(this: Id, _cmd: Sel, _sender: Id) {
+    let on = !config::load(None).map(|c| c.peer_check).unwrap_or(false);
+    match config::set_flag("peer_check", on) {
+        Ok(()) => reload_config(),
+        Err(e) => error_box(&e),
+    }
+    unsafe { refresh(this) };
+}
+
 /// 配置文件被改动后，让正在运行的监听立即生效
 fn reload_config() {
     if let Ok(cfg) = config::load(None) {
@@ -386,12 +399,13 @@ extern "C" fn on_quit(_this: Id, _cmd: Sel, _sender: Id) {
 /// 运行时创建一个 NSObject 子类，作为菜单动作和定时器的目标
 unsafe fn make_delegate() -> Id {
     let cls = objc_allocateClassPair(class(c"NSObject"), c"EasyflowDelegate".as_ptr(), 0);
-    let methods: [(&CStr, *const c_void); 10] = [
+    let methods: [(&CStr, *const c_void); 11] = [
         (c"tick:", on_tick as *const c_void),
         (c"togglePause:", on_toggle_pause as *const c_void),
         (c"reconfigure:", on_reconfigure as *const c_void),
         (c"toggleScroll:", on_toggle_scroll as *const c_void),
         (c"toggleForce:", on_toggle_force as *const c_void),
+        (c"togglePeer:", on_toggle_peer as *const c_void),
         (c"toggleAutostart:", on_toggle_autostart as *const c_void),
         (c"quit:", on_quit as *const c_void),
         (c"menuNeedsUpdate:", on_menu_needs_update as *const c_void),

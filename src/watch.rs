@@ -83,9 +83,16 @@ impl Watcher {
         self.sync_peers();
     }
 
-    /// 按配置启动心跳（只会启动一次），并同步自己的通道号
+    /// 按配置启动 / 停止心跳，并同步自己的通道号
     fn sync_peers(&mut self) {
-        if self.cfg.peer_check && self.peers.is_none() {
+        if !self.cfg.peer_check {
+            // 关闭检查：停止收发并释放端口，不再向局域网发任何包
+            if let Some(p) = self.peers.take() {
+                p.stop();
+            }
+            return;
+        }
+        if self.peers.is_none() {
             self.peers = Peers::start();
             if self.peers.is_none() {
                 eprintln!("无法监听心跳端口，已跳过“对方是否在线”的检查");

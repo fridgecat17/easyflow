@@ -8,7 +8,7 @@
 //! 其他 easyflow 用户串线（它只是个分组标签，不是密码，也不加密）。
 
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,8 @@ pub struct Peers {
     me: AtomicU8,
     seen: Mutex<[Option<Instant>; 10]>,
     settings: Mutex<Settings>,
+    /// 置位后收发线程退出，端口随之释放
+    stopped: AtomicBool,
 }
 
 #[cfg(test)]
@@ -72,10 +74,16 @@ impl Peers {
             me: AtomicU8::new(0),
             seen: Mutex::new([None; 10]),
             settings: Mutex::new(Settings::default()),
+            stopped: AtomicBool::new(false),
         });
         let p = peers.clone();
         std::thread::spawn(move || p.run(sock, instance_id()));
         Some(peers)
+    }
+
+    /// 停止收发心跳并释放端口（最多等一个读超时，约 0.5 秒）。之后需要重新 `start()`。
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
     }
 
     /// 设置分组名和对方地址（`host` 或 `host:端口`；为空则广播）。可随时调用，立即生效。
@@ -127,7 +135,7 @@ impl Peers {
         let mut warned = false;
         let mut buf = [0u8; 64];
         let mut cache = (Instant::now() - RESOLVE, Vec::new(), Vec::new());
-        loop {
+        while !self.stopped.load(Ordering::Relaxed) {
             let me = self.me.load(Ordering::Relaxed);
             if me != 0 && last.elapsed() >= BEAT {
                 last = Instant::now();
@@ -244,6 +252,16 @@ mod tests {
         assert_eq!(&buf[..9], MAGIC);
         assert_eq!(&buf[9..17], &fnv1a("g").to_be_bytes());
         assert_eq!(buf[17], 2);
+    }
+
+    #[test]
+    fn stop_releases_the_port() {
+        let peers = Peers::start_on(47716).expect("bind");
+        assert!(Peers::start_on(47716).is_none(), "运行期间端口被占用");
+        peers.stop();
+        std::thread::sleep(Duration::from_millis(1200));
+        let again = Peers::start_on(47716).expect("停止后端口应已释放，可以重新启动");
+        again.stop();
     }
 
     #[test]

@@ -36,7 +36,8 @@ pub struct Config {
     pub reverse_scroll: bool,
     /// 这台电脑自己的通道号；None = 运行时从鼠标当前所在通道自动识别
     pub self_channel: Option<u8>,
-    /// 切换前检查目标电脑是否在线（局域网心跳），不在线就不切换
+    /// 切换前检查目标电脑是否在线（局域网心跳）。默认关闭；
+    /// 要用就在每台电脑上都打开，否则没打开的那台会被其他电脑当成不在线。
     pub peer_check: bool,
     /// 目标电脑没响应时，是否允许贴住边缘不动一段时间后强制切换
     pub force_switch: bool,
@@ -58,7 +59,7 @@ impl Config {
             only: Vec::new(),
             reverse_scroll: false,
             self_channel: None,
-            peer_check: true,
+            peer_check: false,
             force_switch: true,
             force_hold: Duration::from_millis(0),
             peer_group: String::new(),
@@ -168,8 +169,8 @@ pub fn save(me: u8, edges: &[(Edge, u8)]) -> Result<PathBuf, String> {
         if old.reverse_scroll {
             text.push_str("reverse_mouse_scroll = true\n");
         }
-        if !old.peer_check {
-            text.push_str("peer_check = false\n");
+        if old.peer_check {
+            text.push_str("peer_check = true\n");
         }
         if !old.force_switch {
             text.push_str("force_switch = false\n");
@@ -279,9 +280,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_enable_peer_check_and_force() {
+    fn defaults_peer_check_off_and_force_on() {
         let c = Config::parse("[edges]\nleft = 1\n").unwrap();
-        assert!(c.peer_check && c.force_switch && !c.reverse_scroll);
+        assert!(!c.peer_check, "在线检查默认关闭：不开端口、不发包");
+        assert!(c.force_switch && !c.reverse_scroll);
         assert_eq!(c.self_channel, None);
         assert_eq!(c.force_hold, Duration::from_millis(0));
     }
@@ -289,11 +291,11 @@ mod tests {
     #[test]
     fn parses_new_keys() {
         let c = Config::parse(
-            "self_channel = 2\npeer_check = false\nforce_switch = false\nforce_hold_ms = 5000\n[edges]\nleft = 1\n",
+            "self_channel = 2\npeer_check = true\nforce_switch = false\nforce_hold_ms = 5000\n[edges]\nleft = 1\n",
         )
         .unwrap();
         assert_eq!(c.self_channel, Some(2));
-        assert!(!c.peer_check && !c.force_switch);
+        assert!(c.peer_check && !c.force_switch);
         assert_eq!(c.force_hold, Duration::from_millis(5000));
     }
 

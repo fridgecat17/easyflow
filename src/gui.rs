@@ -431,10 +431,10 @@ fn balloon(hwnd: Hwnd, title: &str, text: &str) {
     }
 }
 
-/// 开关“对方没响应时按住边缘强制切换”，立即生效
-fn toggle_force() {
-    let on = !config::load(None).map(|c| c.force_switch).unwrap_or(true);
-    match config::set_flag("force_switch", on) {
+/// 翻转配置里的一个布尔开关并立即生效；`default` 是配置里没写这一项时的默认值
+fn toggle_flag(key: &str, default: bool, read: fn(&config::Config) -> bool) {
+    let on = !config::load(None).map(|c| read(&c)).unwrap_or(default);
+    match config::set_flag(key, on) {
         Ok(()) => {
             if let Ok(cfg) = config::load(None) {
                 APP.with(|a| {
@@ -465,8 +465,14 @@ unsafe fn show_menu(hwnd: Hwnd) {
     AppendMenuW(menu, 0x800, 0, null());
     AppendMenuW(menu, 0, 1, w(if paused { "继续" } else { "暂停" }).as_ptr());
     AppendMenuW(menu, 0, 2, w("重新配置…").as_ptr());
-    let force = if config::load(None).map(|c| c.force_switch).unwrap_or(true) { 0x8 } else { 0 };
-    AppendMenuW(menu, force, 5, w("对方没响应时，按住边缘强制切换").as_ptr());
+    let cfg = config::load(None).ok();
+    let peer_on = cfg.as_ref().map(|c| c.peer_check).unwrap_or(false);
+    let force_on = cfg.as_ref().map(|c| c.force_switch).unwrap_or(true);
+    let flag = |on: bool| if on { 0x8 } else { 0 }; // MF_CHECKED
+    AppendMenuW(menu, flag(peer_on), 6, w("检查对方是否在线（睡眠 / 关机保护）").as_ptr());
+    // 没开在线检查时，“强制切换”没有意义，置灰
+    let force_flags = flag(force_on) | if peer_on { 0 } else { 0x1 }; // MF_GRAYED
+    AppendMenuW(menu, force_flags, 5, w("对方没响应时，按住边缘强制切换").as_ptr());
     let auto = if platform::autostart_enabled() { 0x8 } else { 0 };
     AppendMenuW(menu, auto, 3, w("开机自动运行").as_ptr());
     AppendMenuW(menu, 0x800, 0, null());
@@ -485,7 +491,8 @@ unsafe fn show_menu(hwnd: Hwnd) {
             tray(hwnd, 1, tip());
         }
         2 => reconfigure(),
-        5 => toggle_force(),
+        5 => toggle_flag("force_switch", true, |c| c.force_switch),
+        6 => toggle_flag("peer_check", false, |c| c.peer_check),
         3 => {
             if let Err(e) = platform::autostart(!platform::autostart_enabled()) {
                 error_box(&e);
