@@ -89,8 +89,8 @@ fn call(
 /// IRoot.GetFeature：返回 feature 在该设备上的索引（0 = 不支持）
 fn feature_index(dev: &HidDevice, idx: u8, id: u16, to: Duration) -> Result<u8, String> {
     // 蓝牙鼠标刚从休眠唤醒时首包可能超时，多试几次
-    for _ in 0..3 {
-        match call(dev, idx, 0, 0, &id.to_be_bytes(), to)? {
+    for _ in 0..5 {
+        match call(dev, idx, 0, 0, &id.to_be_bytes(), to.max(Duration::from_millis(250)))? {
             Reply::Ok(r) => return Ok(r[4]),
             Reply::Err(_) => return Ok(0),
             Reply::Timeout => {}

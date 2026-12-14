@@ -34,8 +34,59 @@ mod win {
     #[link(name = "kernel32")]
     extern "system" {
         fn FreeConsole() -> i32;
+        fn AttachConsole(pid: u32) -> i32;
+        fn GetStdHandle(n: u32) -> *mut c_void;
+        fn SetStdHandle(n: u32, h: *mut c_void) -> i32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            sa: *const c_void,
+            disp: u32,
+            flags: u32,
+            tmpl: *mut c_void,
+        ) -> *mut c_void;
         fn CreateMutexW(attr: *const c_void, owner: i32, name: *const u16) -> *mut c_void;
         fn GetLastError() -> u32;
+    }
+
+    /// GUI 子系统的程序默认没有控制台。若是从终端启动，则接回父终端，
+    /// 这样 `easyflow list` 之类的命令行用法仍能输出；被重定向的句柄保持不动。
+    pub fn attach_console() {
+        unsafe {
+            let bad = |h: *mut c_void| h.is_null() || h as isize == -1;
+            let std_in = GetStdHandle(-10i32 as u32);
+            let std_out = GetStdHandle(-11i32 as u32);
+            let std_err = GetStdHandle(-12i32 as u32);
+            if !bad(std_in) && !bad(std_out) && !bad(std_err) {
+                return;
+            }
+            if AttachConsole(0xFFFF_FFFF) == 0 {
+                return; // 没有父控制台（双击启动）
+            }
+            let open = |name: &str| {
+                let w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+                CreateFileW(w.as_ptr(), 0xC000_0000, 3, std::ptr::null(), 3, 0, std::ptr::null_mut())
+            };
+            if bad(std_in) {
+                let h = open("CONIN$");
+                if !bad(h) {
+                    SetStdHandle(-10i32 as u32, h);
+                }
+            }
+            if bad(std_out) {
+                let h = open("CONOUT$");
+                if !bad(h) {
+                    SetStdHandle(-11i32 as u32, h);
+                }
+            }
+            if bad(std_err) {
+                let h = open("CONOUT$");
+                if !bad(h) {
+                    SetStdHandle(-12i32 as u32, h);
+                }
+            }
+        }
     }
 
     pub fn init() {
@@ -83,11 +134,21 @@ mod win {
         use std::os::windows::process::CommandExt;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         std::process::Command::new(exe)
-            .args(["watch", "--hidden"])
+            .arg("tray")
             .creation_flags(0x0000_0008 | 0x0800_0000) // DETACHED_PROCESS | CREATE_NO_WINDOW
             .spawn()
             .map_err(|e| e.to_string())?;
         Ok(true)
+    }
+
+    pub fn autostart_enabled() -> bool {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("reg")
+            .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "easyflow"])
+            .creation_flags(0x0800_0000)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
     }
 
     pub fn autostart(enable: bool) -> Result<(), String> {
@@ -99,7 +160,7 @@ mod win {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         if enable {
             cmd.args(["add", KEY, "/v", "easyflow", "/t", "REG_SZ", "/f", "/d"])
-                .arg(format!("\"{}\" watch --hidden", exe.display()));
+                .arg(format!("\"{}\" tray", exe.display()));
         } else {
             cmd.args(["delete", KEY, "/v", "easyflow", "/f"]);
         }
@@ -149,6 +210,8 @@ mod mac {
     }
 
     pub fn init() {}
+
+    pub fn attach_console() {}
 
     pub fn cursor() -> Option<(i32, i32)> {
         unsafe {

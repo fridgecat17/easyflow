@@ -1,6 +1,6 @@
 # easyflow
 
-把光标推到屏幕边缘，罗技 Easy-Switch 鼠标/键盘就自动切到另一台电脑。**不需要 Logi Options+**，单个可执行文件，体积不到 300 KB。
+把光标推到屏幕边缘，罗技 Easy-Switch 鼠标/键盘就自动切到另一台电脑。**不需要 Logi Options+**，单个可执行文件，体积约 300 KB。Windows 上双击即可使用。
 
 > A tiny edge-triggered host switcher for Logitech Easy-Switch devices (MX Anywhere / MX Master / MX Keys ...). Push the cursor against a screen edge and your mouse/keyboard jumps to the next computer. No Logi Options+, no network, a single ~300 KB binary. Windows & macOS.
 
@@ -50,13 +50,16 @@ macOS 还可能需要在 **系统设置 → 隐私与安全性 → 输入监控*
 
 **1. 先把鼠标分别配对到每台电脑的不同通道**，例如 Windows 用通道 1，Mac 用通道 2。
 
-**2. 在每台电脑上各运行一次向导**（运行时鼠标要连在这台电脑上）：
+**2. 在每台电脑上各设置一次**（设置时鼠标要连在这台电脑上）。
 
-```sh
-easyflow setup
-```
+- **Windows：直接双击 `easyflow.exe`，不需要终端。** 会弹出向导窗口，自动识别鼠标并读出“这台电脑是通道几”，你只需要点“其他通道的电脑在屏幕的哪一边”。设置完成后 easyflow 常驻屏幕右下角的托盘，右键图标可以暂停、重新配置、设置开机自启或退出。
+- **macOS：** 目前用命令行向导：
 
-向导会自动识别设备、读出“这台电脑是通道几”，你只需要回答“其他通道的电脑在这台电脑屏幕的哪一侧”，然后它会生成配置，并可以设置开机自启、立即在后台启动。
+  ```sh
+  easyflow setup
+  ```
+
+  回答“其他通道的电脑在这台电脑屏幕的哪一侧”，它会生成配置，并可以设置开机自启、立即在后台启动。
 
 **3.** 把光标推到对应的屏幕边缘，停留约 0.25 秒，鼠标就会切过去。
 
@@ -88,7 +91,8 @@ right = 2
 ## 命令
 
 ```text
-easyflow setup              交互式向导（推荐首次使用）
+easyflow                    Windows：双击即可（向导 + 托盘图标）
+easyflow setup              命令行向导（macOS 首次使用）
 easyflow list               列出支持 Easy-Switch 的设备和当前通道
 easyflow switch <通道>       立即把设备切到指定通道
 easyflow watch [--hidden]   监听光标，贴边切换
@@ -108,7 +112,9 @@ easyflow uninstall          取消开机自启
 
 ## 状态
 
-- Windows：已在 MX Anywhere 3S（蓝牙）上验证设备发现、通道读取和贴边检测。
+- Windows：已在 MX Anywhere 3S（蓝牙）上验证设备发现、通道读取、贴边检测，以及双击向导和托盘运行。真实的跨电脑切换还需要在两台电脑上完整跑一遍。
+- Windows 没有数字签名，首次运行时 SmartScreen 可能提示“未知发布者”，点“更多信息 → 仍要运行”即可。
+- 在终端里运行 `easyflow list` 等命令时，Windows 上输出可能出现在下一个提示符之后（程序是图形子系统），属于正常现象。
 - macOS：代码已写好并通过 CI 编译，**但还没在真机上完整测试**，欢迎反馈。
 
 ## 声明

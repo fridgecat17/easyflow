@@ -2,6 +2,7 @@
 //!
 //! 支持：注释、`[edges]` 段、整数、字符串数组。
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -93,6 +94,46 @@ impl Config {
         }
         Ok(cfg)
     }
+}
+
+/// 按顺序查找并解析配置文件：显式路径，或 程序旁边 / ~/.config
+pub fn load(explicit: Option<PathBuf>) -> Result<Config, String> {
+    let mut candidates = Vec::new();
+    if let Some(p) = explicit {
+        candidates.push(p);
+    } else {
+        if let Ok(exe) = std::env::current_exe() {
+            candidates.push(exe.with_file_name("easyflow.toml"));
+        }
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            candidates.push(PathBuf::from(home).join(".config").join("easyflow.toml"));
+        }
+    }
+    for p in &candidates {
+        if let Ok(text) = std::fs::read_to_string(p) {
+            return Config::parse(&text).map_err(|e| format!("{}: {e}", p.display()));
+        }
+    }
+    Err(format!(
+        "找不到配置文件，已查找: {}\n可参考 easyflow.example.toml",
+        candidates.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+    ))
+}
+
+/// 把向导的结果写成配置文件（放在程序旁边，旧文件备份为 .bak）
+pub fn save(me: u8, edges: &[(Edge, u8)]) -> Result<PathBuf, String> {
+    let mut text = format!("# 由 easyflow setup 生成。这台电脑 = 通道 {me}\n[edges]\n");
+    for (e, ch) in edges {
+        text.push_str(&format!("{} = {ch}\n", e.name()));
+    }
+    let path = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("easyflow.toml");
+    if path.exists() {
+        let _ = std::fs::rename(&path, path.with_extension("toml.bak"));
+    }
+    std::fs::write(&path, &text).map_err(|e| e.to_string())?;
+    Ok(path)
 }
 
 fn num(v: &str, ln: usize) -> Result<u64, String> {
