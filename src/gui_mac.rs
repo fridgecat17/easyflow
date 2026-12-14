@@ -245,6 +245,9 @@ unsafe fn fill_menu(menu: Id, delegate: Id) {
     add("检查对方是否在线（睡眠 / 关机保护）", Some(c"togglePeer:"), peer);
     // 没开在线检查时，“强制切换”没有意义：不挂动作，菜单项显示为灰色
     add("对方没响应时，按住边缘强制切换", if peer { Some(c"toggleForce:") } else { None }, force);
+    // 分组名 / 对方地址目前在配置文件里改：用文本编辑打开，改完保存再点“重新加载配置”
+    add("打开配置文件（分组名 / 对方地址等）", Some(c"openConfig:"), false);
+    add("重新加载配置", Some(c"reloadConfig:"), false);
     add("开机自动运行", Some(c"toggleAutostart:"), platform::autostart_enabled());
     separator();
     add("退出", Some(c"quit:"), false);
@@ -352,6 +355,29 @@ extern "C" fn on_toggle_peer(this: Id, _cmd: Sel, _sender: Id) {
     unsafe { refresh(this) };
 }
 
+extern "C" fn on_open_config(_this: Id, _cmd: Sel, _sender: Id) {
+    match config::active_path() {
+        // -t：用默认的文本编辑器打开，而不是按 .toml 关联的其它程序
+        Some(p) => {
+            if let Err(e) = std::process::Command::new("open").arg("-t").arg(&p).status() {
+                error_box(&format!("无法打开 {}：{e}", p.display()));
+            }
+        }
+        None => error_box("找不到配置文件，请先完成设置。"),
+    }
+}
+
+extern "C" fn on_reload_config(this: Id, _cmd: Sel, _sender: Id) {
+    match config::load(None) {
+        Ok(_) => {
+            reload_config();
+            info_box("配置已重新加载，立即生效。");
+        }
+        Err(e) => error_box(&format!("配置文件有问题，已保持原来的设置：\n\n{e}")),
+    }
+    unsafe { refresh(this) };
+}
+
 /// 配置文件被改动后，让正在运行的监听立即生效
 fn reload_config() {
     if let Ok(cfg) = config::load(None) {
@@ -399,13 +425,15 @@ extern "C" fn on_quit(_this: Id, _cmd: Sel, _sender: Id) {
 /// 运行时创建一个 NSObject 子类，作为菜单动作和定时器的目标
 unsafe fn make_delegate() -> Id {
     let cls = objc_allocateClassPair(class(c"NSObject"), c"EasyflowDelegate".as_ptr(), 0);
-    let methods: [(&CStr, *const c_void); 11] = [
+    let methods: [(&CStr, *const c_void); 13] = [
         (c"tick:", on_tick as *const c_void),
         (c"togglePause:", on_toggle_pause as *const c_void),
         (c"reconfigure:", on_reconfigure as *const c_void),
         (c"toggleScroll:", on_toggle_scroll as *const c_void),
         (c"toggleForce:", on_toggle_force as *const c_void),
         (c"togglePeer:", on_toggle_peer as *const c_void),
+        (c"openConfig:", on_open_config as *const c_void),
+        (c"reloadConfig:", on_reload_config as *const c_void),
         (c"toggleAutostart:", on_toggle_autostart as *const c_void),
         (c"quit:", on_quit as *const c_void),
         (c"menuNeedsUpdate:", on_menu_needs_update as *const c_void),

@@ -256,23 +256,71 @@ fn strip_comment(s: &str) -> &str {
     s
 }
 
-/// 修改现有配置文件里的某个开关（其余内容原样保留）
+/// 正在使用的配置文件路径（第一个存在的候选）
 #[cfg(any(windows, target_os = "macos"))]
-pub fn set_flag(key: &str, on: bool) -> Result<(), String> {
-    let path = candidates(None)
-        .into_iter()
-        .find(|p| p.exists())
-        .ok_or("找不到配置文件，请先完成设置")?;
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+pub fn active_path() -> Option<PathBuf> {
+    candidates(None).into_iter().find(|p| p.exists())
+}
+
+/// 在配置文本里设置 / 删除一个顶层配置项，其余内容原样保留。
+/// `value` 为 None 表示删除这一项（恢复默认）。
+fn edit_line(text: &str, key: &str, value: Option<&str>) -> String {
     let mut lines: Vec<&str> = text
         .lines()
         .filter(|l| l.split('=').next().map(str::trim) != Some(key))
         .collect();
-    // 顶层配置项必须写在任何 [段] 之前：插到第一个 [ 之前，没有段就放最后
-    let at = lines.iter().position(|l| l.trim_start().starts_with('[')).unwrap_or(lines.len());
-    let line = format!("{key} = {on}");
-    lines.insert(at, &line);
-    std::fs::write(&path, lines.join("\n") + "\n").map_err(|e| e.to_string())
+    let line;
+    if let Some(v) = value {
+        // 顶层配置项必须写在任何 [段] 之前：插到第一个 [ 之前，没有段就放最后
+        let at = lines.iter().position(|l| l.trim_start().starts_with('[')).unwrap_or(lines.len());
+        line = format!("{key} = {v}");
+        lines.insert(at, &line);
+    }
+    lines.join("\n") + "\n"
+}
+
+/// 修改现有配置文件里的一项（`value` 是写进文件的原始文本，None = 删除）
+#[cfg(any(windows, target_os = "macos"))]
+fn set_value(key: &str, value: Option<&str>) -> Result<(), String> {
+    let path = active_path().ok_or("找不到配置文件，请先完成设置")?;
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    std::fs::write(&path, edit_line(&text, key, value)).map_err(|e| e.to_string())
+}
+
+/// 修改现有配置文件里的某个开关（其余内容原样保留）
+#[cfg(any(windows, target_os = "macos"))]
+pub fn set_flag(key: &str, on: bool) -> Result<(), String> {
+    set_value(key, Some(if on { "true" } else { "false" }))
+}
+
+/// 把用户输入的“对方地址”拆成列表：逗号、分号、空格、换行（含全角）都可以分隔
+pub fn parse_hosts(input: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for h in input.split(|c: char| c.is_whitespace() || ",;，；、".contains(c)) {
+        if h.is_empty() {
+            continue;
+        }
+        if h.contains(['"', '#', '[', ']', '=']) {
+            return Err(format!("地址 `{h}` 含有不允许的字符"));
+        }
+        out.push(h.to_string());
+    }
+    Ok(out)
+}
+
+/// 保存分组名和对方地址；留空 = 删除这一项，恢复默认（空分组 / 广播）
+#[cfg(any(windows, target_os = "macos"))]
+pub fn set_peer_options(group: &str, hosts: &[String]) -> Result<(), String> {
+    let group = group.trim();
+    if group.contains(['"', '\n', '\r']) {
+        return Err("分组名不能包含双引号或换行".into());
+    }
+    if let Some(h) = hosts.iter().find(|h| h.contains(['"', '\n', '\r'])) {
+        return Err(format!("地址 `{h}` 含有不允许的字符"));
+    }
+    set_value("peer_group", (!group.is_empty()).then(|| format!("\"{group}\"")).as_deref())?;
+    let list = hosts.iter().map(|h| format!("\"{h}\"")).collect::<Vec<_>>().join(", ");
+    set_value("peer_hosts", (!hosts.is_empty()).then(|| format!("[{list}]")).as_deref())
 }
 
 #[cfg(test)]
@@ -307,6 +355,44 @@ mod tests {
         assert!(Config::parse("peer_group = office\n").is_err());
         let d = Config::parse("").unwrap();
         assert!(d.peer_group.is_empty() && d.peer_hosts.is_empty());
+    }
+
+    #[test]
+    fn edit_line_sets_replaces_and_removes() {
+        let base = "# 注释\nself_channel = 1\n[edges]\nright = 2\n";
+        // 新增：必须落在 [edges] 之前，否则会被当成 edges 段里的项
+        let a = edit_line(base, "peer_check", Some("true"));
+        assert!(a.find("peer_check").unwrap() < a.find("[edges]").unwrap());
+        let c = Config::parse(&a).unwrap();
+        assert!(c.peer_check);
+        assert_eq!(c.edges, vec![(Edge::Right, 2)]);
+        // 替换：不会重复
+        let b = edit_line(&a, "peer_check", Some("false"));
+        assert_eq!(b.matches("peer_check").count(), 1);
+        assert!(!Config::parse(&b).unwrap().peer_check);
+        // 删除：恢复默认，其它内容不动
+        let d = edit_line(&a, "peer_check", None);
+        assert!(!d.contains("peer_check") && d.contains("# 注释") && d.contains("right = 2"));
+        // 没有任何段时放在最后
+        assert!(edit_line("self_channel = 1\n", "force_switch", Some("false")).ends_with("force_switch = false\n"));
+    }
+
+    #[test]
+    fn peer_options_round_trip_through_the_file_format() {
+        let hosts = parse_hosts("192.168.1.5, win-pc.local:47653；10.0.0.2\n").unwrap();
+        assert_eq!(hosts, vec!["192.168.1.5", "win-pc.local:47653", "10.0.0.2"]);
+        assert!(parse_hosts("   ").unwrap().is_empty());
+        assert!(parse_hosts("a\"b").is_err());
+        assert!(parse_hosts("a#b").is_err());
+
+        // 写成文件内容再解析回来，应当一致（包含中文分组名）
+        let list = hosts.iter().map(|h| format!("\"{h}\"")).collect::<Vec<_>>().join(", ");
+        let text = edit_line("[edges]\nright = 2\n", "peer_group", Some("\"我的 办公桌\""));
+        let text = edit_line(&text, "peer_hosts", Some(&format!("[{list}]")));
+        let c = Config::parse(&text).unwrap();
+        assert_eq!(c.peer_group, "我的 办公桌");
+        assert_eq!(c.peer_hosts, hosts);
+        assert_eq!(c.edges, vec![(Edge::Right, 2)]);
     }
 
     #[test]
