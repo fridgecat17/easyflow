@@ -16,6 +16,10 @@ edge_margin = 2
 # 不写或留空 = 切换所有支持 Easy-Switch 的罗技设备（键盘、鼠标一起切）。
 # only = ["Anywhere"]
 
+# 仅 macOS：只反转鼠标滚轮的滚动方向（滚轮上滚 = 页面向上滚，和 Windows 一致），
+# 触控板不受影响。需要“辅助功能”权限。也可以在菜单栏图标的菜单里开关。默认 false。
+# reverse_mouse_scroll = true
+
 # 边缘 -> 目标通道。可用的边：left / right / top / bottom。
 # 想再加一台电脑，就多写一行。
 

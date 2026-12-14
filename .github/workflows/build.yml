@@ -17,10 +17,10 @@ jobs:
             archive: zip
           - os: macos-latest
             target: aarch64-apple-darwin
-            archive: tar.gz
+            archive: zip
           - os: macos-latest
             target: x86_64-apple-darwin
-            archive: tar.gz
+            archive: zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -32,7 +32,7 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Package (Windows)
-        if: matrix.archive == 'zip'
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $name = "easyflow-${{ matrix.target }}"
@@ -42,13 +42,13 @@ jobs:
           Compress-Archive -Path $name -DestinationPath "$name.zip"
 
       - name: Package (macOS)
-        if: matrix.archive == 'tar.gz'
+        if: runner.os == 'macOS'
         run: |
           name="easyflow-${{ matrix.target }}"
           mkdir "$name"
-          cp "target/${{ matrix.target }}/release/easyflow" "$name/"
+          sh macos/bundle.sh "target/${{ matrix.target }}/release/easyflow" "$name"
           cp easyflow.example.toml LICENSE "$name/"
-          tar -czf "$name.tar.gz" "$name"
+          ditto -c -k --keepParent "$name" "$name.zip"
 
       - uses: actions/upload-artifact@v4
         with:

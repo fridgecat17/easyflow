@@ -32,6 +32,8 @@ pub struct Config {
     pub margin: i32,
     /// 设备名过滤；空 = 全部
     pub only: Vec<String>,
+    /// macOS：只反转鼠标滚轮方向（与 Windows 一致），触控板不变
+    pub reverse_scroll: bool,
 }
 
 impl Config {
@@ -42,6 +44,7 @@ impl Config {
             cooldown: Duration::from_millis(1000),
             margin: 2,
             only: Vec::new(),
+            reverse_scroll: false,
         };
         let mut section = String::new();
 
@@ -88,6 +91,13 @@ impl Config {
                     "cooldown_ms" => cfg.cooldown = Duration::from_millis(num(v, ln)?),
                     "edge_margin" => cfg.margin = num(v, ln)? as i32,
                     "only" => cfg.only = str_array(v, ln)?,
+                    "reverse_mouse_scroll" => {
+                        cfg.reverse_scroll = match v {
+                            "true" => true,
+                            "false" => false,
+                            _ => return Err(format!("第 {ln} 行：应为 true 或 false")),
+                        }
+                    }
                     _ => return Err(format!("第 {ln} 行：未知配置项 `{k}`")),
                 }
             }
@@ -98,17 +108,7 @@ impl Config {
 
 /// 按顺序查找并解析配置文件：显式路径，或 程序旁边 / ~/.config
 pub fn load(explicit: Option<PathBuf>) -> Result<Config, String> {
-    let mut candidates = Vec::new();
-    if let Some(p) = explicit {
-        candidates.push(p);
-    } else {
-        if let Ok(exe) = std::env::current_exe() {
-            candidates.push(exe.with_file_name("easyflow.toml"));
-        }
-        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-            candidates.push(PathBuf::from(home).join(".config").join("easyflow.toml"));
-        }
-    }
+    let candidates = candidates(explicit);
     for p in &candidates {
         if let Ok(text) = std::fs::read_to_string(p) {
             return Config::parse(&text).map_err(|e| format!("{}: {e}", p.display()));
@@ -120,15 +120,42 @@ pub fn load(explicit: Option<PathBuf>) -> Result<Config, String> {
     ))
 }
 
+fn candidates(explicit: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(p) = explicit {
+        candidates.push(p);
+    } else {
+        if let Ok(exe) = std::env::current_exe() {
+            candidates.push(exe.with_file_name("easyflow.toml"));
+        }
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            candidates.push(PathBuf::from(home).join(".config").join("easyflow.toml"));
+        }
+    }
+    candidates
+}
+
 /// 把向导的结果写成配置文件（放在程序旁边，旧文件备份为 .bak）
 pub fn save(me: u8, edges: &[(Edge, u8)]) -> Result<PathBuf, String> {
-    let mut text = format!("# 由 easyflow setup 生成。这台电脑 = 通道 {me}\n[edges]\n");
+    let mut text = format!("# 由 easyflow setup 生成。这台电脑 = 通道 {me}\n");
+    // 重新配置时保留已有的滚轮设置
+    if load(None).map(|c| c.reverse_scroll).unwrap_or(false) {
+        text.push_str("reverse_mouse_scroll = true\n");
+    }
+    text.push_str("[edges]\n");
     for (e, ch) in edges {
         text.push_str(&format!("{} = {ch}\n", e.name()));
     }
-    let path = std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .with_file_name("easyflow.toml");
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // 放在 macOS 的 .app 包里时不能往包内写（会破坏签名），改放 ~/.config
+    let path = if exe.to_string_lossy().contains(".app/Contents/") {
+        let home = std::env::var("HOME").map_err(|e| e.to_string())?;
+        let dir = PathBuf::from(home).join(".config");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        dir.join("easyflow.toml")
+    } else {
+        exe.with_file_name("easyflow.toml")
+    };
     if path.exists() {
         let _ = std::fs::rename(&path, path.with_extension("toml.bak"));
     }
@@ -171,4 +198,23 @@ fn strip_comment(s: &str) -> &str {
         }
     }
     s
+}
+
+/// 修改现有配置文件里的 `reverse_mouse_scroll`（其余内容原样保留）
+#[cfg(target_os = "macos")]
+pub fn set_reverse_scroll(on: bool) -> Result<(), String> {
+    let path = candidates(None)
+        .into_iter()
+        .find(|p| p.exists())
+        .ok_or("找不到配置文件，请先完成设置")?;
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut lines: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("reverse_mouse_scroll"))
+        .collect();
+    // 顶层配置项必须写在任何 [段] 之前：插到第一个 [ 之前，没有段就放最后
+    let at = lines.iter().position(|l| l.trim_start().starts_with('[')).unwrap_or(lines.len());
+    let line = format!("reverse_mouse_scroll = {on}");
+    lines.insert(at, &line);
+    std::fs::write(&path, lines.join("\n") + "\n").map_err(|e| e.to_string())
 }

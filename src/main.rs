@@ -5,8 +5,13 @@
 mod config;
 #[cfg(windows)]
 mod gui;
+#[cfg(target_os = "macos")]
+#[path = "gui_mac.rs"]
+mod gui;
 mod hidpp;
 mod platform;
+#[cfg(target_os = "macos")]
+mod scroll_mac;
 mod watch;
 
 use config::{Config, Edge};
@@ -18,8 +23,8 @@ const HELP: &str = "\
 easyflow - 贴屏幕边缘切换罗技 Easy-Switch 设备（不需要 Logi Options+）
 
 用法:
-  easyflow                         Windows：双击即可（向导 + 托盘图标）
-  easyflow setup                   命令行向导：自动识别设备并生成配置
+  easyflow                         双击即可（向导 + 托盘/菜单栏图标）
+  easyflow setup                   命令行向导（不想用图形界面时）
   easyflow list                    列出支持 Easy-Switch 的设备及其当前通道
   easyflow switch <通道>           立即把所有设备切到指定通道（1/2/3）
   easyflow watch [--hidden]        命令行监听光标，贴边就切换
@@ -35,8 +40,13 @@ fn main() {
     platform::attach_console();
     if let Err(e) = run() {
         eprintln!("错误: {e}");
+        // Windows 是 GUI 子系统，双击时没有控制台，只能弹框；macOS 只在图形模式下弹框，命令行用法只打印
         #[cfg(windows)]
         gui::error_box(&e);
+        #[cfg(target_os = "macos")]
+        if matches!(std::env::args().nth(1).as_deref(), None | Some("tray")) {
+            gui::error_box(&e);
+        }
         std::process::exit(1);
     }
 }
@@ -64,7 +74,7 @@ fn run() -> Result<(), String> {
     platform::init();
     match cmd.as_deref() {
         // 双击 / 开机自启：图形界面
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         None | Some("tray") => gui::run(),
         Some("setup") => setup(verbose),
         Some("list") => list(verbose),
@@ -106,6 +116,10 @@ fn list(verbose: bool) -> Result<(), String> {
     if eps.is_empty() {
         println!("没有找到支持 Easy-Switch 的罗技设备。");
         println!("提示：鼠标当前必须连在这台电脑上；加 -v 查看扫描细节。");
+        #[cfg(target_os = "macos")]
+        if platform::hid_access() != 0 {
+            println!("提示：还没有“输入监控”权限（系统设置 → 隐私与安全性 → 输入监控），没有它扫不到设备。");
+        }
     }
     for ep in &eps {
         println!("{}  当前通道 {}/{}  (设备索引 {:#04X})", ep.name, ep.cur + 1, ep.nhosts, ep.idx);
@@ -191,7 +205,7 @@ fn setup(verbose: bool) -> Result<(), String> {
             println!("已在后台启动，现在就可以把光标推到屏幕边缘试试");
         }
     } else {
-        println!("之后手动运行: easyflow watch");
+        println!("之后手动运行: easyflow（菜单栏图标）或 easyflow watch（命令行）");
     }
     println!("\n另一台电脑上也运行一次 easyflow setup 即可。");
     Ok(())

@@ -246,38 +246,94 @@ mod mac {
         }
     }
 
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOHIDCheckAccess(request: u32) -> u32;
+        fn IOHIDRequestAccess(request: u32) -> u8;
+    }
+    extern "C" {
+        fn flock(fd: i32, op: i32) -> i32;
+    }
+
+    /// “输入监控”权限：0 = 已授权，1 = 被拒绝，2 = 还没问过。
+    /// 打开罗技 HID 设备需要这个权限，否则 hidapi 什么都扫不到。
+    pub fn hid_access() -> u32 {
+        unsafe { IOHIDCheckAccess(1) } // kIOHIDRequestTypeListenEvent
+    }
+
+    /// 还没授权时弹出系统的授权提示（已授权 / 已拒绝时不会重复弹）
+    pub fn request_hid_access() {
+        if hid_access() != 0 {
+            unsafe { IOHIDRequestAccess(1) };
+        }
+    }
+
+    /// 返回 false 表示已有实例在运行（用 flock，进程退出时系统自动释放）
     pub fn single_instance() -> bool {
-        true
+        use std::os::fd::AsRawFd;
+        let path = std::env::temp_dir().join("easyflow.lock");
+        let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path) else {
+            return true;
+        };
+        let ok = unsafe { flock(f.as_raw_fd(), 2 | 4) } == 0; // LOCK_EX | LOCK_NB
+        if ok {
+            std::mem::forget(f); // 一直持有到进程结束
+        }
+        ok
     }
 
     pub fn hide_console() {}
 
-    /// launchctl load 已经会立刻启动
+    fn plist_path() -> Result<String, String> {
+        let home = std::env::var("HOME").map_err(|e| e.to_string())?;
+        Ok(format!("{home}/Library/LaunchAgents/com.easyflow.plist"))
+    }
+
+    /// 在后台启动菜单栏程序；返回是否由本函数启动
     pub fn start_now() -> Result<bool, String> {
+        let plist = plist_path()?;
+        if std::path::Path::new(&plist).exists() {
+            // 交给 launchd 启动：脱离当前终端，关掉终端也不会退出
+            let _ = std::process::Command::new("launchctl").args(["load", "-w", &plist]).status();
+            return Ok(true);
+        }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        std::process::Command::new(exe).arg("tray").spawn().map_err(|e| e.to_string())?;
         Ok(true)
     }
 
+    pub fn autostart_enabled() -> bool {
+        plist_path().map(|p| std::path::Path::new(&p).exists()).unwrap_or(false)
+    }
+
+    /// 只增删 LaunchAgent 文件，下次登录生效；不会在这里立刻再启动一个实例。
     pub fn autostart(enable: bool) -> Result<(), String> {
         use std::process::Command;
-        let home = std::env::var("HOME").map_err(|e| e.to_string())?;
-        let plist = format!("{home}/Library/LaunchAgents/com.easyflow.plist");
+        let plist = plist_path()?;
         if enable {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let exe = exe.display().to_string().replace('&', "&amp;").replace('<', "&lt;");
             let body = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
 <plist version=\"1.0\"><dict>\n\
 <key>Label</key><string>com.easyflow</string>\n\
-<key>ProgramArguments</key><array><string>{}</string><string>watch</string></array>\n\
+<key>ProgramArguments</key><array><string>{exe}</string><string>tray</string></array>\n\
 <key>RunAtLoad</key><true/>\n\
-<key>KeepAlive</key><true/>\n\
-</dict></plist>\n",
-                exe.display()
+<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n\
+<key>ProcessType</key><string>Interactive</string>\n\
+<key>LimitLoadToSessionType</key><string>Aqua</string>\n\
+</dict></plist>\n"
             );
+            if let Some(dir) = std::path::Path::new(&plist).parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
             std::fs::write(&plist, body).map_err(|e| e.to_string())?;
-            Command::new("launchctl").args(["load", "-w", &plist]).status().map_err(|e| e.to_string())?;
         } else {
-            let _ = Command::new("launchctl").args(["unload", "-w", &plist]).status();
+            // 如果当前进程就是 launchd 启动的，unload 会把自己杀掉，所以跳过
+            if std::env::var("XPC_SERVICE_NAME").as_deref() != Ok("com.easyflow") {
+                let _ = Command::new("launchctl").args(["unload", "-w", &plist]).output();
+            }
             let _ = std::fs::remove_file(&plist);
         }
         Ok(())
