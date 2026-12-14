@@ -34,6 +34,18 @@ pub struct Config {
     pub only: Vec<String>,
     /// macOS：只反转鼠标滚轮方向（与 Windows 一致），触控板不变
     pub reverse_scroll: bool,
+    /// 这台电脑自己的通道号；None = 运行时从鼠标当前所在通道自动识别
+    pub self_channel: Option<u8>,
+    /// 切换前检查目标电脑是否在线（局域网心跳），不在线就不切换
+    pub peer_check: bool,
+    /// 目标电脑没响应时，是否允许贴住边缘不动一段时间后强制切换
+    pub force_switch: bool,
+    /// 强制切换需要贴边的时长
+    pub force_hold: Duration,
+    /// 心跳分组名：只和同名分组的 easyflow 互相识别，避免和同网段其他人串线
+    pub peer_group: String,
+    /// 对方电脑的地址（IP 或主机名，可带 :端口）。非空时心跳只发给它们，不再广播
+    pub peer_hosts: Vec<String>,
 }
 
 impl Config {
@@ -45,6 +57,12 @@ impl Config {
             margin: 2,
             only: Vec::new(),
             reverse_scroll: false,
+            self_channel: None,
+            peer_check: true,
+            force_switch: true,
+            force_hold: Duration::from_millis(0),
+            peer_group: String::new(),
+            peer_hosts: Vec::new(),
         };
         let mut section = String::new();
 
@@ -91,12 +109,18 @@ impl Config {
                     "cooldown_ms" => cfg.cooldown = Duration::from_millis(num(v, ln)?),
                     "edge_margin" => cfg.margin = num(v, ln)? as i32,
                     "only" => cfg.only = str_array(v, ln)?,
-                    "reverse_mouse_scroll" => {
-                        cfg.reverse_scroll = match v {
-                            "true" => true,
-                            "false" => false,
-                            _ => return Err(format!("第 {ln} 行：应为 true 或 false")),
+                    "reverse_mouse_scroll" => cfg.reverse_scroll = boolean(v, ln)?,
+                    "peer_check" => cfg.peer_check = boolean(v, ln)?,
+                    "force_switch" => cfg.force_switch = boolean(v, ln)?,
+                    "force_hold_ms" => cfg.force_hold = Duration::from_millis(num(v, ln)?),
+                    "peer_group" => cfg.peer_group = string(v, ln)?,
+                    "peer_hosts" => cfg.peer_hosts = str_array(v, ln)?,
+                    "self_channel" => {
+                        let ch = num(v, ln)?;
+                        if !(1..=9).contains(&ch) {
+                            return Err(format!("第 {ln} 行：通道号应在 1~9 之间"));
                         }
+                        cfg.self_channel = Some(ch as u8);
                     }
                     _ => return Err(format!("第 {ln} 行：未知配置项 `{k}`")),
                 }
@@ -138,9 +162,25 @@ fn candidates(explicit: Option<PathBuf>) -> Vec<PathBuf> {
 /// 把向导的结果写成配置文件（放在程序旁边，旧文件备份为 .bak）
 pub fn save(me: u8, edges: &[(Edge, u8)]) -> Result<PathBuf, String> {
     let mut text = format!("# 由 easyflow setup 生成。这台电脑 = 通道 {me}\n");
-    // 重新配置时保留已有的滚轮设置
-    if load(None).map(|c| c.reverse_scroll).unwrap_or(false) {
-        text.push_str("reverse_mouse_scroll = true\n");
+    text.push_str(&format!("self_channel = {me}\n"));
+    // 重新配置时保留已有的开关设置
+    if let Ok(old) = load(None) {
+        if old.reverse_scroll {
+            text.push_str("reverse_mouse_scroll = true\n");
+        }
+        if !old.peer_check {
+            text.push_str("peer_check = false\n");
+        }
+        if !old.force_switch {
+            text.push_str("force_switch = false\n");
+        }
+        if !old.peer_group.is_empty() {
+            text.push_str(&format!("peer_group = \"{}\"\n", old.peer_group));
+        }
+        if !old.peer_hosts.is_empty() {
+            let hosts: Vec<String> = old.peer_hosts.iter().map(|h| format!("\"{h}\"")).collect();
+            text.push_str(&format!("peer_hosts = [{}]\n", hosts.join(", ")));
+        }
     }
     text.push_str("[edges]\n");
     for (e, ch) in edges {
@@ -161,6 +201,21 @@ pub fn save(me: u8, edges: &[(Edge, u8)]) -> Result<PathBuf, String> {
     }
     std::fs::write(&path, &text).map_err(|e| e.to_string())?;
     Ok(path)
+}
+
+fn string(v: &str, ln: usize) -> Result<String, String> {
+    v.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .map(str::to_string)
+        .ok_or_else(|| format!("第 {ln} 行：字符串需要用双引号包起来"))
+}
+
+fn boolean(v: &str, ln: usize) -> Result<bool, String> {
+    match v {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("第 {ln} 行：应为 true 或 false")),
+    }
 }
 
 fn num(v: &str, ln: usize) -> Result<u64, String> {
@@ -200,9 +255,9 @@ fn strip_comment(s: &str) -> &str {
     s
 }
 
-/// 修改现有配置文件里的 `reverse_mouse_scroll`（其余内容原样保留）
-#[cfg(target_os = "macos")]
-pub fn set_reverse_scroll(on: bool) -> Result<(), String> {
+/// 修改现有配置文件里的某个开关（其余内容原样保留）
+#[cfg(any(windows, target_os = "macos"))]
+pub fn set_flag(key: &str, on: bool) -> Result<(), String> {
     let path = candidates(None)
         .into_iter()
         .find(|p| p.exists())
@@ -210,11 +265,52 @@ pub fn set_reverse_scroll(on: bool) -> Result<(), String> {
     let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let mut lines: Vec<&str> = text
         .lines()
-        .filter(|l| !l.trim_start().starts_with("reverse_mouse_scroll"))
+        .filter(|l| l.split('=').next().map(str::trim) != Some(key))
         .collect();
     // 顶层配置项必须写在任何 [段] 之前：插到第一个 [ 之前，没有段就放最后
     let at = lines.iter().position(|l| l.trim_start().starts_with('[')).unwrap_or(lines.len());
-    let line = format!("reverse_mouse_scroll = {on}");
+    let line = format!("{key} = {on}");
     lines.insert(at, &line);
     std::fs::write(&path, lines.join("\n") + "\n").map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_enable_peer_check_and_force() {
+        let c = Config::parse("[edges]\nleft = 1\n").unwrap();
+        assert!(c.peer_check && c.force_switch && !c.reverse_scroll);
+        assert_eq!(c.self_channel, None);
+        assert_eq!(c.force_hold, Duration::from_millis(0));
+    }
+
+    #[test]
+    fn parses_new_keys() {
+        let c = Config::parse(
+            "self_channel = 2\npeer_check = false\nforce_switch = false\nforce_hold_ms = 5000\n[edges]\nleft = 1\n",
+        )
+        .unwrap();
+        assert_eq!(c.self_channel, Some(2));
+        assert!(!c.peer_check && !c.force_switch);
+        assert_eq!(c.force_hold, Duration::from_millis(5000));
+    }
+
+    #[test]
+    fn parses_peer_group_and_hosts() {
+        let c = Config::parse("peer_group = \"office-a\"\npeer_hosts = [\"192.168.1.5\", \"win-pc.local:47653\"]\n").unwrap();
+        assert_eq!(c.peer_group, "office-a");
+        assert_eq!(c.peer_hosts, vec!["192.168.1.5", "win-pc.local:47653"]);
+        assert!(Config::parse("peer_group = office\n").is_err());
+        let d = Config::parse("").unwrap();
+        assert!(d.peer_group.is_empty() && d.peer_hosts.is_empty());
+    }
+
+    #[test]
+    fn rejects_bad_values() {
+        assert!(Config::parse("peer_check = yes\n").is_err());
+        assert!(Config::parse("self_channel = 0\n").is_err());
+        assert!(Config::parse("self_channel = 10\n").is_err());
+    }
 }

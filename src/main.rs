@@ -9,6 +9,7 @@ mod gui;
 #[path = "gui_mac.rs"]
 mod gui;
 mod hidpp;
+mod peers;
 mod platform;
 #[cfg(target_os = "macos")]
 mod scroll_mac;

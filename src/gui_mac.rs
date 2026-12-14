@@ -166,7 +166,7 @@ fn wizard(api: &mut HidApi) -> Result<bool, String> {
     let first_run = config::load(None).map(|c| c.edges.is_empty()).unwrap_or(true);
     config::save(me, &edges)?;
     if first_run && yes_no(SCROLL_HELP) {
-        config::set_reverse_scroll(true)?;
+        config::set_flag("reverse_mouse_scroll", true)?;
     }
     if !platform::autostart_enabled() && yes_no("开机时自动运行 easyflow？") {
         platform::autostart(true)?;
@@ -239,6 +239,8 @@ unsafe fn fill_menu(menu: Id, delegate: Id) {
     add("重新配置…", Some(c"reconfigure:"), false);
     let reverse = config::load(None).map(|c| c.reverse_scroll).unwrap_or(false);
     add("反转滚轮方向", Some(c"toggleScroll:"), reverse);
+    let force = config::load(None).map(|c| c.force_switch).unwrap_or(true);
+    add("对方没响应时，按住边缘强制切换", Some(c"toggleForce:"), force);
     add("开机自动运行", Some(c"toggleAutostart:"), platform::autostart_enabled());
     separator();
     add("退出", Some(c"quit:"), false);
@@ -320,12 +322,34 @@ extern "C" fn on_reconfigure(this: Id, _cmd: Sel, _sender: Id) {
 
 extern "C" fn on_toggle_scroll(this: Id, _cmd: Sel, _sender: Id) {
     let on = !config::load(None).map(|c| c.reverse_scroll).unwrap_or(false);
-    if let Err(e) = config::set_reverse_scroll(on) {
+    if let Err(e) = config::set_flag("reverse_mouse_scroll", on) {
         error_box(&e);
     } else if !scroll::set_reverse(on) {
         scroll_permission_hint(); // 配置已保存为开启，授权后会自动生效
     }
     unsafe { refresh(this) };
+}
+
+extern "C" fn on_toggle_force(this: Id, _cmd: Sel, _sender: Id) {
+    let on = !config::load(None).map(|c| c.force_switch).unwrap_or(true);
+    match config::set_flag("force_switch", on) {
+        Ok(()) => reload_config(),
+        Err(e) => error_box(&e),
+    }
+    unsafe { refresh(this) };
+}
+
+/// 配置文件被改动后，让正在运行的监听立即生效
+fn reload_config() {
+    if let Ok(cfg) = config::load(None) {
+        APP.with(|a| {
+            if let Ok(mut a) = a.try_borrow_mut() {
+                if let Some(w) = a.as_mut() {
+                    w.set_config(cfg);
+                }
+            }
+        });
+    }
 }
 
 extern "C" fn on_toggle_autostart(this: Id, _cmd: Sel, _sender: Id) {
@@ -362,11 +386,12 @@ extern "C" fn on_quit(_this: Id, _cmd: Sel, _sender: Id) {
 /// 运行时创建一个 NSObject 子类，作为菜单动作和定时器的目标
 unsafe fn make_delegate() -> Id {
     let cls = objc_allocateClassPair(class(c"NSObject"), c"EasyflowDelegate".as_ptr(), 0);
-    let methods: [(&CStr, *const c_void); 9] = [
+    let methods: [(&CStr, *const c_void); 10] = [
         (c"tick:", on_tick as *const c_void),
         (c"togglePause:", on_toggle_pause as *const c_void),
         (c"reconfigure:", on_reconfigure as *const c_void),
         (c"toggleScroll:", on_toggle_scroll as *const c_void),
+        (c"toggleForce:", on_toggle_force as *const c_void),
         (c"toggleAutostart:", on_toggle_autostart as *const c_void),
         (c"quit:", on_quit as *const c_void),
         (c"menuNeedsUpdate:", on_menu_needs_update as *const c_void),
@@ -413,7 +438,9 @@ pub fn run() -> Result<(), String> {
             }
         };
         let reverse_scroll = cfg.reverse_scroll;
-        APP.with(|a| *a.borrow_mut() = Some(Watcher::new(cfg, api, false)));
+        let mut watcher = Watcher::new(cfg, api, false);
+        watcher.notifier = Some(Box::new(|title, text| platform::notify(title, text)));
+        APP.with(|a| *a.borrow_mut() = Some(watcher));
         if reverse_scroll {
             scroll::set_reverse(true); // 没权限时会弹系统授权提示，授权后由 tick 自动补上
         }

@@ -21,6 +21,8 @@
 	<!-- 只在菜单栏显示，不出现在 Dock 里 -->
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>easyflow 通过局域网检测另一台电脑是否在线，避免把鼠标切到已睡眠或关机的电脑上。只发送“我是通道 N”，不传输任何输入内容。</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>

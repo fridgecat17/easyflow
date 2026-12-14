@@ -412,6 +412,44 @@ fn tray(hwnd: Hwnd, op: u32, tip: &str) {
     }
 }
 
+/// 托盘气泡通知
+fn balloon(hwnd: Hwnd, title: &str, text: &str) {
+    unsafe {
+        let mut d: NotifyIconData = zeroed();
+        d.cb_size = size_of::<NotifyIconData>() as u32;
+        d.hwnd = hwnd;
+        d.uid = 1;
+        d.flags = 0x10; // NIF_INFO
+        for (i, c) in w(text).iter().take(255).enumerate() {
+            d.info[i] = *c;
+        }
+        for (i, c) in w(title).iter().take(63).enumerate() {
+            d.info_title[i] = *c;
+        }
+        d.info_flags = 1; // NIIF_INFO
+        Shell_NotifyIconW(1, &mut d); // NIM_MODIFY
+    }
+}
+
+/// 开关“对方没响应时按住边缘强制切换”，立即生效
+fn toggle_force() {
+    let on = !config::load(None).map(|c| c.force_switch).unwrap_or(true);
+    match config::set_flag("force_switch", on) {
+        Ok(()) => {
+            if let Ok(cfg) = config::load(None) {
+                APP.with(|a| {
+                    if let Ok(mut a) = a.try_borrow_mut() {
+                        if let Some(watcher) = a.as_mut() {
+                            watcher.set_config(cfg);
+                        }
+                    }
+                });
+            }
+        }
+        Err(e) => error_box(&e),
+    }
+}
+
 fn tip() -> &'static str {
     if PAUSED.with(|p| p.get()) {
         "easyflow（已暂停）"
@@ -427,6 +465,8 @@ unsafe fn show_menu(hwnd: Hwnd) {
     AppendMenuW(menu, 0x800, 0, null());
     AppendMenuW(menu, 0, 1, w(if paused { "继续" } else { "暂停" }).as_ptr());
     AppendMenuW(menu, 0, 2, w("重新配置…").as_ptr());
+    let force = if config::load(None).map(|c| c.force_switch).unwrap_or(true) { 0x8 } else { 0 };
+    AppendMenuW(menu, force, 5, w("对方没响应时，按住边缘强制切换").as_ptr());
     let auto = if platform::autostart_enabled() { 0x8 } else { 0 };
     AppendMenuW(menu, auto, 3, w("开机自动运行").as_ptr());
     AppendMenuW(menu, 0x800, 0, null());
@@ -445,6 +485,7 @@ unsafe fn show_menu(hwnd: Hwnd) {
             tray(hwnd, 1, tip());
         }
         2 => reconfigure(),
+        5 => toggle_force(),
         3 => {
             if let Err(e) = platform::autostart(!platform::autostart_enabled()) {
                 error_box(&e);
@@ -570,6 +611,14 @@ pub fn run() -> Result<(), String> {
         }
         TASKBAR_CREATED.with(|t| t.set(RegisterWindowMessageW(w("TaskbarCreated").as_ptr())));
         tray(hwnd, 0, tip()); // NIM_ADD
+        {
+            let h = hwnd as usize;
+            APP.with(|a| {
+                if let Some(watcher) = a.borrow_mut().as_mut() {
+                    watcher.notifier = Some(Box::new(move |title, text| balloon(h as Hwnd, title, text)));
+                }
+            });
+        }
         SetTimer(hwnd, 1, 40, null());
 
         if first_run {

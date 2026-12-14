@@ -284,6 +284,17 @@ mod mac {
 
     pub fn hide_console() {}
 
+    /// 弹出系统通知（不阻塞）
+    pub fn notify(title: &str, text: &str) {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ");
+        let script = format!("display notification \"{}\" with title \"{}\"", esc(text), esc(title));
+        if let Ok(mut child) = std::process::Command::new("osascript").args(["-e", &script]).spawn() {
+            std::thread::spawn(move || {
+                let _ = child.wait(); // 回收子进程，避免僵尸进程
+            });
+        }
+    }
+
     fn plist_path() -> Result<String, String> {
         let home = std::env::var("HOME").map_err(|e| e.to_string())?;
         Ok(format!("{home}/Library/LaunchAgents/com.easyflow.plist"))
