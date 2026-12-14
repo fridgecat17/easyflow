@@ -108,6 +108,72 @@ fn yes_no(text: &str) -> bool {
     alert("easyflow", text, &["是", "否"], 1) == 0
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+/// 带若干输入框的对话框：每项是（说明文字，初始内容）。点“保存”返回各输入框的内容，点“取消”返回 None
+fn input_dialog(title: &str, intro: &str, fields: &[(&str, &str)]) -> Option<Vec<String>> {
+    unsafe {
+        activate();
+        let a = send!(Id; send!(Id; class(c"NSAlert"), c"alloc"), c"init");
+        send!((); a, c"setMessageText:", nsstring(title) => Id);
+        send!((); a, c"setInformativeText:", nsstring(intro) => Id);
+        send!((); a, c"setAlertStyle:", 1isize => isize);
+        send!(Id; a, c"addButtonWithTitle:", nsstring("保存") => Id);
+        send!(Id; a, c"addButtonWithTitle:", nsstring("取消") => Id);
+
+        let (width, label_h, field_h, gap) = (420.0, 34.0, 24.0, 10.0);
+        let total = fields.len() as f64 * (label_h + field_h + gap);
+        let view = send!(Id; send!(Id; class(c"NSView"), c"alloc"),
+            c"initWithFrame:", CGRect { x: 0.0, y: 0.0, w: width, h: total } => CGRect);
+        let mut inputs: Vec<Id> = Vec::new();
+        let mut y = total;
+        for (label, value) in fields {
+            y -= label_h;
+            let l = send!(Id; class(c"NSTextField"), c"wrappingLabelWithString:", nsstring(label) => Id);
+            send!((); l, c"setFrame:", CGRect { x: 0.0, y, w: width, h: label_h } => CGRect);
+            send!((); view, c"addSubview:", l => Id);
+            y -= field_h;
+            let f = send!(Id; send!(Id; class(c"NSTextField"), c"alloc"),
+                c"initWithFrame:", CGRect { x: 0.0, y, w: width, h: field_h } => CGRect);
+            send!((); f, c"setStringValue:", nsstring(value) => Id);
+            send!((); view, c"addSubview:", f => Id);
+            inputs.push(f);
+            y -= gap;
+        }
+        send!((); a, c"setAccessoryView:", view => Id);
+        send!((); a, c"layout");
+        let win = send!(Id; a, c"window");
+        send!((); win, c"setLevel:", 3isize => isize); // NSFloatingWindowLevel
+        if let Some(first) = inputs.first() {
+            send!((); win, c"setInitialFirstResponder:", *first => Id);
+        }
+        let r = send!(isize; a, c"runModal");
+        let out = (r == 1000).then(|| {
+            inputs
+                .iter()
+                .map(|f| {
+                    let s = send!(Id; *f, c"stringValue");
+                    let c = send!(*const c_char; s, c"UTF8String");
+                    CStr::from_ptr(c).to_string_lossy().into_owned()
+                })
+                .collect::<Vec<_>>()
+        });
+        for f in inputs {
+            send!((); f, c"release");
+        }
+        send!((); view, c"release");
+        send!((); a, c"release");
+        out
+    }
+}
+
 /// 弹出带若干选项的窗口，返回所选序号；点“取消”返回 None
 fn choose(title: &str, text: &str, options: &[&str]) -> Option<usize> {
     // NSAlert 把第一个按钮放在最右边，所以倒着加，视觉上从左到右才是 options 的顺序
@@ -204,28 +270,32 @@ fn open_privacy(page: &str) {
         .status();
 }
 
+/// 往 menu 里加一项；action 为 None 时显示为灰色
+unsafe fn add_item(menu: Id, delegate: Id, title: &str, action: Option<&CStr>, checked: bool) {
+    let it = send!(Id; send!(Id; class(c"NSMenuItem"), c"alloc"),
+        c"initWithTitle:action:keyEquivalent:",
+        nsstring(title) => Id,
+        action.map_or(null_mut(), sel) => Sel,
+        nsstring("") => Id);
+    if action.is_some() {
+        send!((); it, c"setTarget:", delegate => Id);
+    }
+    if checked {
+        send!((); it, c"setState:", 1isize => isize); // NSControlStateValueOn
+    }
+    send!((); menu, c"addItem:", it => Id);
+    send!((); it, c"release");
+}
+
+unsafe fn add_separator(menu: Id) {
+    let it = send!(Id; class(c"NSMenuItem"), c"separatorItem");
+    send!((); menu, c"addItem:", it => Id);
+}
+
 /// 把菜单项填进 menu（每次展开菜单前都会重新填，所以状态总是最新的）
 unsafe fn fill_menu(menu: Id, delegate: Id) {
     let paused = PAUSED.with(|p| p.get());
-    let add = |title: &str, action: Option<&CStr>, checked: bool| {
-        let it = send!(Id; send!(Id; class(c"NSMenuItem"), c"alloc"),
-            c"initWithTitle:action:keyEquivalent:",
-            nsstring(title) => Id,
-            action.map_or(null_mut(), sel) => Sel,
-            nsstring("") => Id);
-        if action.is_some() {
-            send!((); it, c"setTarget:", delegate => Id);
-        }
-        if checked {
-            send!((); it, c"setState:", 1isize => isize); // NSControlStateValueOn
-        }
-        send!((); menu, c"addItem:", it => Id);
-        send!((); it, c"release");
-    };
-    let separator = || {
-        let it = send!(Id; class(c"NSMenuItem"), c"separatorItem");
-        send!((); menu, c"addItem:", it => Id);
-    };
+    let add = |title: &str, action: Option<&CStr>, checked: bool| add_item(menu, delegate, title, action, checked);
     add(if paused { "easyflow - 已暂停" } else { "easyflow - 运行中" }, None, false);
     let missing = missing_permissions();
     if missing & 1 != 0 {
@@ -234,22 +304,33 @@ unsafe fn fill_menu(menu: Id, delegate: Id) {
     if missing & 2 != 0 {
         add("⚠️ 缺少“辅助功能”权限，滚轮反转未生效（点此设置）", Some(c"openAccessibility:"), false);
     }
-    separator();
+    add_separator(menu);
     add(if paused { "继续" } else { "暂停" }, Some(c"togglePause:"), false);
     add("重新配置…", Some(c"reconfigure:"), false);
     let reverse = config::load(None).map(|c| c.reverse_scroll).unwrap_or(false);
     add("反转滚轮方向", Some(c"toggleScroll:"), reverse);
+    add("开机自动运行", Some(c"toggleAutostart:"), platform::autostart_enabled());
+
+    // 高级设置子菜单（和 Windows 托盘一致）
     let cfg = config::load(None).ok();
     let peer = cfg.as_ref().map(|c| c.peer_check).unwrap_or(false);
     let force = cfg.as_ref().map(|c| c.force_switch).unwrap_or(true);
-    add("检查对方是否在线（睡眠 / 关机保护）", Some(c"togglePeer:"), peer);
+    let adv = send!(Id; send!(Id; class(c"NSMenu"), c"alloc"), c"initWithTitle:", nsstring("高级设置") => Id);
+    add_item(adv, delegate, "检查对方是否在线（睡眠 / 关机保护）", Some(c"togglePeer:"), peer);
     // 没开在线检查时，“强制切换”没有意义：不挂动作，菜单项显示为灰色
-    add("对方没响应时，按住边缘强制切换", if peer { Some(c"toggleForce:") } else { None }, force);
-    // 分组名 / 对方地址目前在配置文件里改：用文本编辑打开，改完保存再点“重新加载配置”
-    add("打开配置文件（分组名 / 对方地址等）", Some(c"openConfig:"), false);
-    add("重新加载配置", Some(c"reloadConfig:"), false);
-    add("开机自动运行", Some(c"toggleAutostart:"), platform::autostart_enabled());
-    separator();
+    add_item(adv, delegate, "对方没响应时，按住边缘强制切换", if peer { Some(c"toggleForce:") } else { None }, force);
+    add_item(adv, delegate, "分组名 / 对方地址…", Some(c"peerSettings:"), false);
+    add_separator(adv);
+    add_item(adv, delegate, "打开配置文件", Some(c"openConfig:"), false);
+    add_item(adv, delegate, "重新加载配置", Some(c"reloadConfig:"), false);
+    let adv_item = send!(Id; send!(Id; class(c"NSMenuItem"), c"alloc"),
+        c"initWithTitle:action:keyEquivalent:", nsstring("高级设置") => Id, null_mut() => Sel, nsstring("") => Id);
+    send!((); adv_item, c"setSubmenu:", adv => Id);
+    send!((); menu, c"addItem:", adv_item => Id);
+    send!((); adv_item, c"release");
+    send!((); adv, c"release");
+
+    add_separator(menu);
     add("退出", Some(c"quit:"), false);
 }
 
@@ -355,6 +436,34 @@ extern "C" fn on_toggle_peer(this: Id, _cmd: Sel, _sender: Id) {
     unsafe { refresh(this) };
 }
 
+extern "C" fn on_peer_settings(this: Id, _cmd: Sel, _sender: Id) {
+    let cfg = match config::load(None) {
+        Ok(c) => c,
+        Err(e) => return error_box(&e),
+    };
+    let intro = "这两项只在开启“检查对方是否在线”后才有作用，而且每台电脑都要填一样的。\n在家里或自己的小局域网里通常不用填，留空即可；在公司、宿舍等共用网络里，建议填一个自己取的分组名，避免和别人的 easyflow 串线。";
+    let hosts_now = cfg.peer_hosts.join(", ");
+    let Some(v) = input_dialog(
+        "在线检查设置",
+        intro,
+        &[
+            ("分组名（只是标签，不是密码，也不加密）：", &cfg.peer_group),
+            ("对方电脑的地址（IP 或主机名，可填多个，用逗号或空格隔开；留空 = 在局域网广播）：", &hosts_now),
+        ],
+    ) else {
+        return;
+    };
+    let hosts = match config::parse_hosts(&v[1]) {
+        Ok(h) => h,
+        Err(e) => return error_box(&e),
+    };
+    match config::set_peer_options(&v[0], &hosts) {
+        Ok(()) => reload_config(),
+        Err(e) => error_box(&e),
+    }
+    unsafe { refresh(this) };
+}
+
 extern "C" fn on_open_config(_this: Id, _cmd: Sel, _sender: Id) {
     match config::active_path() {
         // -t：用默认的文本编辑器打开，而不是按 .toml 关联的其它程序
@@ -425,13 +534,14 @@ extern "C" fn on_quit(_this: Id, _cmd: Sel, _sender: Id) {
 /// 运行时创建一个 NSObject 子类，作为菜单动作和定时器的目标
 unsafe fn make_delegate() -> Id {
     let cls = objc_allocateClassPair(class(c"NSObject"), c"EasyflowDelegate".as_ptr(), 0);
-    let methods: [(&CStr, *const c_void); 13] = [
+    let methods: [(&CStr, *const c_void); 14] = [
         (c"tick:", on_tick as *const c_void),
         (c"togglePause:", on_toggle_pause as *const c_void),
         (c"reconfigure:", on_reconfigure as *const c_void),
         (c"toggleScroll:", on_toggle_scroll as *const c_void),
         (c"toggleForce:", on_toggle_force as *const c_void),
         (c"togglePeer:", on_toggle_peer as *const c_void),
+        (c"peerSettings:", on_peer_settings as *const c_void),
         (c"openConfig:", on_open_config as *const c_void),
         (c"reloadConfig:", on_reload_config as *const c_void),
         (c"toggleAutostart:", on_toggle_autostart as *const c_void),
