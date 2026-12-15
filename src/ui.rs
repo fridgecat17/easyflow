@@ -11,8 +11,11 @@ use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOp
 use hidapi::HidApi;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------- 托盘 / 菜单栏进程这一侧：打开窗口
@@ -22,6 +25,9 @@ thread_local! {
     static HISTORY_CHILD: RefCell<Option<Child>> = const { RefCell::new(None) };
 }
 
+/// 面板进程自己持有的单实例锁（进程退出时自动释放）
+static UI_LOCK: Mutex<Option<File>> = Mutex::new(None);
+
 fn spawn(arg: &str) -> Result<Child, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     #[cfg(windows)]
@@ -29,12 +35,96 @@ fn spawn(arg: &str) -> Result<Child, String> {
     Command::new(exe).arg(arg).spawn().map_err(|e| format!("无法打开窗口：{e}"))
 }
 
-/// 已在运行则把窗口拉到前台；否则新开一个
+fn ui_lock_path(kind: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("easyflow-ui-{kind}.lock"))
+}
+
+/// 尝试独占面板锁；拿到则由调用方一直拿着（放到 UI_LOCK 里），拿不到说明已有实例
+fn try_acquire_ui_lock(kind: &str) -> Option<File> {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn flock(fd: i32, op: i32) -> i32;
+        }
+        use std::os::fd::AsRawFd;
+        let f = OpenOptions::new().create(true).truncate(false).write(true).open(ui_lock_path(kind)).ok()?;
+        if unsafe { flock(f.as_raw_fd(), 2 | 4) } != 0 {
+            // LOCK_EX | LOCK_NB
+            return None;
+        }
+        Some(f)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // share_mode(0) = 不与其它进程共享，已有实例打开时会失败
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .share_mode(0)
+            .open(ui_lock_path(kind))
+            .ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = kind;
+        Some(File::create(ui_lock_path("dummy")).ok()?)
+    }
+}
+
+fn ui_already_open(kind: &str) -> bool {
+    try_acquire_ui_lock(kind).is_none()
+}
+
+fn hold_ui_lock(kind: &str) -> bool {
+    let Some(f) = try_acquire_ui_lock(kind) else {
+        return false;
+    };
+    *UI_LOCK.lock().unwrap() = Some(f);
+    true
+}
+
+/// 按命令行参数找已在跑的面板进程（丢了 Child 句柄时也能找到）
+fn find_ui_pid(arg: &str) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("pgrep").args(["-f", &format!("MacOS/easyflow {arg}")]).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let me = std::process::id();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .find(|&pid| pid != me)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = arg;
+        None
+    }
+}
+
+fn focus_existing(arg: &str, title: &str) {
+    if let Some(pid) = find_ui_pid(arg) {
+        focus_window(pid, title);
+    }
+    let _ = focus_window_by_title(title);
+}
+
+/// 已在运行则把窗口拉到前台；否则新开一个。全局同一类面板只允许一个。
 fn ensure_child(
     slot: &'static std::thread::LocalKey<RefCell<Option<Child>>>,
     arg: &str,
     title: &str,
 ) -> Result<(), String> {
+    let kind = match arg {
+        "ui-settings" => "settings",
+        "ui-history" => "history",
+        "ui-setup" => "setup",
+        other => other,
+    };
     slot.with(|c| {
         let mut c = c.borrow_mut();
         if let Some(child) = c.as_mut() {
@@ -43,7 +133,11 @@ fn ensure_child(
                 return Ok(());
             }
         }
-        // 设置 / 历史可能是托盘或另一个面板开的：按标题找已有窗口，避免重复开
+        // 锁还在 = 别的进程已经开着（本进程丢了 Child、或是从另一个面板点开的）
+        if ui_already_open(kind) {
+            focus_existing(arg, title);
+            return Ok(());
+        }
         if focus_window_by_title(title) {
             return Ok(());
         }
@@ -103,22 +197,28 @@ fn focus_window_by_title(title: &str) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
+        // 注意：AppleScript 即便 `return false`，osascript 的退出码仍是 0。
+        // 必须看 stdout，否则会误判“窗口已存在”而不再启动子进程，面板就打不开。
         let esc = title.replace('\\', "\\\\").replace('"', "\\\"");
         let script = format!(
             "tell application \"System Events\"\n\
-               set frontmost of first process whose name is \"easyflow\" to true\n\
                try\n\
-                 perform action \"AXRaise\" of (first window of process \"easyflow\" whose name is \"{esc}\")\n\
-                 return true\n\
+                 repeat with p in (every process whose name is \"easyflow\")\n\
+                   try\n\
+                     set w to first window of p whose name is \"{esc}\"\n\
+                     set frontmost of p to true\n\
+                     perform action \"AXRaise\" of w\n\
+                     return true\n\
+                   end try\n\
+                 end repeat\n\
                end try\n\
                return false\n\
              end tell"
         );
-        Command::new("osascript")
-            .args(["-e", &script])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        let Ok(out) = Command::new("osascript").args(["-e", &script]).output() else {
+            return false;
+        };
+        out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -234,6 +334,12 @@ pub fn run(mode: Mode) -> Result<(), String> {
     } else {
         SETTINGS_TITLE
     };
+    let kind = if mode == Mode::Setup { "setup" } else { "settings" };
+    // 已有同名面板：提到前台后自己退出，避免点一次开一个
+    if !hold_ui_lock(kind) {
+        focus_existing(if mode == Mode::Setup { "ui-setup" } else { "ui-settings" }, title);
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([580.0, 660.0])
@@ -254,6 +360,10 @@ pub fn run(mode: Mode) -> Result<(), String> {
 }
 
 fn run_history() -> Result<(), String> {
+    if !hold_ui_lock("history") {
+        focus_existing("ui-history", HISTORY_TITLE);
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([520.0, 560.0])
