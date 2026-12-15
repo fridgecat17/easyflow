@@ -262,6 +262,12 @@ pub fn active_path() -> Option<PathBuf> {
     candidates(None).into_iter().find(|p| p.exists())
 }
 
+/// 配置文件的最后修改时间：托盘 / 菜单栏程序靠它发现“设置窗口或手动改过了配置”
+#[cfg(any(windows, target_os = "macos"))]
+pub fn stamp() -> Option<std::time::SystemTime> {
+    std::fs::metadata(active_path()?).ok()?.modified().ok()
+}
+
 /// 在配置文本里设置 / 删除一个顶层配置项，其余内容原样保留。
 /// `value` 为 None 表示删除这一项（恢复默认）。
 fn edit_line(text: &str, key: &str, value: Option<&str>) -> String {

@@ -10,6 +10,10 @@ hidapi = { version = "2", default-features = false, features = ["windows-native"
 [target.'cfg(target_os = "macos")'.dependencies]
 hidapi = { version = "2", default-features = false, features = ["macos-shared-device"] }
 
+# 设置 / 向导窗口（egui）。只在带图形界面的平台上编译
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "system_fonts"] }
+
 [profile.release]
 opt-level = "z"
 lto = true

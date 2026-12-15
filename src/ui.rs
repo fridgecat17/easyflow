@@ -1,0 +1,546 @@
+//! 设置 / 向导窗口（egui），Windows 和 macOS 用同一套界面。
+//!
+//! 窗口跑在 easyflow 自己的子进程里（`easyflow ui-setup` / `ui-settings`）：
+//! 托盘 / 菜单栏进程继续用各自的原生代码，互不干扰；窗口把结果写进配置文件，
+//! 托盘 / 菜单栏进程发现配置文件变了会自动重新加载。
+
+use crate::config::{self, Edge};
+use crate::{hidpp, platform};
+use eframe::egui::{self, Color32, RichText};
+use hidapi::HidApi;
+use std::cell::RefCell;
+use std::process::{Child, Command};
+use std::sync::mpsc::{self, Receiver};
+
+// ---------------------------------------------------------------- 托盘 / 菜单栏进程这一侧：打开窗口
+
+thread_local! {
+    static CHILD: RefCell<Option<Child>> = const { RefCell::new(None) };
+}
+
+fn spawn(arg: &str) -> Result<Child, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        // 允许新窗口抢到前台，否则只会在任务栏里闪一下
+        #[link(name = "user32")]
+        extern "system" {
+            fn AllowSetForegroundWindow(pid: u32) -> i32;
+        }
+        unsafe { AllowSetForegroundWindow(u32::MAX) }; // ASFW_ANY
+    }
+    Command::new(exe).arg(arg).spawn().map_err(|e| format!("无法打开设置窗口：{e}"))
+}
+
+/// 打开设置窗口；已经开着就什么都不做
+pub fn open_settings() -> Result<(), String> {
+    CHILD.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(child) = c.as_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                return Ok(());
+            }
+        }
+        *c = Some(spawn("ui-settings")?);
+        Ok(())
+    })
+}
+
+/// 第一次运行：打开向导窗口并等它关闭。返回配置是否已经可用（用户中途关掉则为 false）
+pub fn run_setup_and_wait() -> Result<bool, String> {
+    spawn("ui-setup")?.wait().map_err(|e| e.to_string())?;
+    Ok(config::load(None).map(|c| !c.edges.is_empty()).unwrap_or(false))
+}
+
+// ---------------------------------------------------------------- 窗口这一侧
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// 第一次运行的向导：完成后显示“设置完成”，然后关闭
+    Setup,
+    /// 日常设置页
+    Settings,
+}
+
+const TITLE: &str = "easyflow";
+const EDGES: [(Edge, &str); 4] = [(Edge::Left, "左边"), (Edge::Right, "右边"), (Edge::Top, "上边"), (Edge::Bottom, "下边")];
+
+const RED: Color32 = Color32::from_rgb(214, 69, 65);
+const GREEN: Color32 = Color32::from_rgb(46, 160, 90);
+
+pub fn run(mode: Mode) -> Result<(), String> {
+    // 还没有配置（或配置里没有任何边）时，设置页没有意义，先走向导
+    let configured = config::load(None).map(|c| !c.edges.is_empty()).unwrap_or(false);
+    let mode = if configured { mode } else { Mode::Setup };
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([580.0, 660.0])
+            .with_min_inner_size([480.0, 420.0]),
+        centered: true,
+        ..Default::default()
+    };
+    eframe::run_native(
+        TITLE,
+        options,
+        Box::new(move |cc| {
+            style(&cc.egui_ctx);
+            Ok(Box::new(App::new(mode)))
+        }),
+    )
+    .map_err(|e| format!("无法打开窗口：{e}"))
+}
+
+fn style(ctx: &egui::Context) {
+    ctx.global_style_mut(|s| {
+        for f in s.text_styles.values_mut() {
+            f.size *= 1.15;
+        }
+        s.spacing.item_spacing = egui::vec2(10.0, 9.0);
+        s.spacing.button_padding = egui::vec2(16.0, 7.0);
+    });
+}
+
+struct Found {
+    name: String,
+    /// 这台电脑是通道几（1 起始）
+    me: u8,
+    /// 鼠标一共有几个通道
+    n: u8,
+}
+
+#[derive(Clone)]
+enum Screen {
+    /// 正在识别鼠标
+    Scan,
+    NotFound(String),
+    /// 给其它通道的电脑选边
+    Assign,
+    /// 向导完成
+    Done,
+    Settings,
+}
+
+struct Form {
+    autostart: bool,
+    #[cfg(target_os = "macos")]
+    reverse: bool,
+    peer_check: bool,
+    force_switch: bool,
+    group: String,
+    hosts: String,
+}
+
+struct App {
+    mode: Mode,
+    screen: Screen,
+    scan: Option<Receiver<Result<Found, String>>>,
+    found: Option<Found>,
+    /// （通道号，放在哪一边；None = 没有这台）
+    slots: Vec<(u8, Option<Edge>)>,
+    // 向导里的附加选项（只在第一次设置时问）
+    wiz_autostart: bool,
+    #[cfg(target_os = "macos")]
+    wiz_reverse: bool,
+    form: Form,
+    /// 开机自启动当前的真实状态（保存时和表单比较，避免无谓地改注册表 / LaunchAgent）
+    autostart_now: bool,
+    /// （是不是错误, 文字）
+    status: Option<(bool, String)>,
+}
+
+fn load_form() -> (Form, Option<String>) {
+    let autostart = platform::autostart_enabled();
+    match config::load(None) {
+        Ok(c) => (
+            Form {
+                autostart,
+                #[cfg(target_os = "macos")]
+                reverse: c.reverse_scroll,
+                peer_check: c.peer_check,
+                force_switch: c.force_switch,
+                group: c.peer_group,
+                hosts: c.peer_hosts.join(", "),
+            },
+            None,
+        ),
+        Err(e) => (
+            Form {
+                autostart,
+                #[cfg(target_os = "macos")]
+                reverse: false,
+                peer_check: false,
+                force_switch: true,
+                group: String::new(),
+                hosts: String::new(),
+            },
+            Some(e),
+        ),
+    }
+}
+
+fn scan() -> Result<Found, String> {
+    let mut api = HidApi::new().map_err(|e| e.to_string())?;
+    let eps = hidpp::discover(&mut api, false);
+    let Some(ep) = eps.first() else {
+        #[allow(unused_mut)]
+        let mut msg = String::from("没有找到支持 Easy-Switch 的罗技鼠标。\n\n请确认鼠标现在连在这台电脑上（蓝牙或接收器），然后重试。");
+        #[cfg(target_os = "macos")]
+        if platform::hid_access() != 0 {
+            msg.push_str(
+                "\n\n另外：easyflow 还没有“输入监控”权限。请在 系统设置 → 隐私与安全性 → 输入监控 里勾选它，然后重新打开 easyflow。",
+            );
+        }
+        return Err(msg);
+    };
+    Ok(Found { name: ep.name.clone(), me: ep.cur + 1, n: ep.nhosts })
+}
+
+/// 用系统默认的文本编辑器打开配置文件
+fn open_config_file() -> Result<(), String> {
+    let path = config::active_path().ok_or("找不到配置文件")?;
+    #[cfg(windows)]
+    let r = Command::new("notepad.exe").arg(&path).spawn();
+    #[cfg(target_os = "macos")]
+    let r = Command::new("open").arg("-t").arg(&path).spawn(); // -t：用文本编辑器，而不是按 .toml 关联的程序
+    r.map(|_| ()).map_err(|e| format!("无法打开 {}：{e}", path.display()))
+}
+
+impl App {
+    fn new(mode: Mode) -> App {
+        let (form, err) = load_form();
+        let autostart_now = form.autostart;
+        App {
+            mode,
+            screen: if mode == Mode::Setup { Screen::Scan } else { Screen::Settings },
+            scan: None,
+            found: None,
+            slots: Vec::new(),
+            wiz_autostart: true,
+            #[cfg(target_os = "macos")]
+            wiz_reverse: form.reverse,
+            form,
+            autostart_now,
+            status: err.map(|e| (true, e)),
+        }
+    }
+
+    fn start_scan(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(scan());
+            ctx.request_repaint();
+        });
+        self.scan = Some(rx);
+        self.screen = Screen::Scan;
+    }
+
+    fn poll_scan(&mut self) {
+        let Some(rx) = &self.scan else { return };
+        let Ok(result) = rx.try_recv() else { return };
+        self.scan = None;
+        match result {
+            Ok(found) => {
+                // 重新设置时，把现有的选择预先填上
+                let old = config::load(None).map(|c| c.edges).unwrap_or_default();
+                self.slots = (1..=found.n)
+                    .filter(|c| *c != found.me)
+                    .map(|ch| (ch, old.iter().find(|(_, c)| *c == ch).map(|(e, _)| *e)))
+                    .collect();
+                self.found = Some(found);
+                self.status = None;
+                self.screen = Screen::Assign;
+            }
+            Err(msg) => self.screen = Screen::NotFound(msg),
+        }
+    }
+
+    fn close(ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// 从向导返回：向导模式直接关窗，设置页模式回到设置页
+    fn leave_wizard(&mut self, ctx: &egui::Context) {
+        if self.mode == Mode::Setup {
+            Self::close(ctx);
+        } else {
+            self.screen = Screen::Settings;
+        }
+    }
+
+    fn save_wizard(&mut self) -> Result<(), String> {
+        let found = self.found.as_ref().ok_or("还没有识别到鼠标")?;
+        let edges: Vec<(Edge, u8)> = self.slots.iter().filter_map(|(ch, e)| e.map(|e| (e, *ch))).collect();
+        if edges.is_empty() {
+            return Err("请至少给一台电脑选一个边".into());
+        }
+        config::save(found.me, &edges)?;
+        if self.mode == Mode::Setup {
+            #[cfg(target_os = "macos")]
+            config::set_flag("reverse_mouse_scroll", self.wiz_reverse)?;
+            if self.wiz_autostart != platform::autostart_enabled() {
+                platform::autostart(self.wiz_autostart)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn save_settings(&mut self) -> Result<(), String> {
+        let hosts = config::parse_hosts(&self.form.hosts)?;
+        let f = &self.form;
+        config::set_flag("peer_check", f.peer_check)?;
+        config::set_flag("force_switch", f.force_switch)?;
+        config::set_peer_options(&f.group, &hosts)?;
+        #[cfg(target_os = "macos")]
+        config::set_flag("reverse_mouse_scroll", f.reverse)?;
+        if f.autostart != self.autostart_now {
+            platform::autostart(f.autostart)?;
+            self.autostart_now = f.autostart;
+        }
+        Ok(())
+    }
+
+    fn status_line(&self, ui: &mut egui::Ui) {
+        if let Some((is_err, text)) = &self.status {
+            ui.label(RichText::new(text).color(if *is_err { RED } else { GREEN }));
+        }
+    }
+
+    // ------------------------------------------------------------ 各个界面
+
+    fn ui_scan(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(60.0);
+        ui.vertical_centered(|ui| {
+            ui.spinner();
+            ui.add_space(12.0);
+            ui.heading("正在识别鼠标…");
+            ui.label("请确认鼠标现在连在这台电脑上（蓝牙或接收器）。");
+        });
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    }
+
+    fn ui_not_found(&mut self, ui: &mut egui::Ui, msg: &str) {
+        ui.heading("没有找到鼠标");
+        ui.add_space(6.0);
+        ui.label(msg);
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.button("重试").clicked() {
+                self.start_scan(ui.ctx());
+            }
+            let back = if self.mode == Mode::Setup { "关闭" } else { "返回" };
+            if ui.button(back).clicked() {
+                self.leave_wizard(ui.ctx());
+            }
+        });
+    }
+
+    fn ui_assign(&mut self, ui: &mut egui::Ui) {
+        ui.heading("设置屏幕边缘");
+        ui.add_space(4.0);
+        if let Some(f) = &self.found {
+            ui.label(format!("已找到：{}", f.name));
+            ui.label(RichText::new(format!("这台电脑 = 通道 {}", f.me)).strong());
+        }
+        ui.separator();
+        ui.label("鼠标的光标推到屏幕哪一边，就切换到对应通道的电脑。请选择其它电脑相对这台电脑的位置：");
+        ui.add_space(2.0);
+
+        for i in 0..self.slots.len() {
+            let taken: Vec<Edge> = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .filter_map(|(_, (_, e))| *e)
+                .collect();
+            let ch = self.slots[i].0;
+            ui.group(|ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(format!("通道 {ch} 的电脑，在这台电脑屏幕的……")).strong());
+                ui.horizontal_wrapped(|ui| {
+                    for (edge, label) in EDGES {
+                        let selected = self.slots[i].1 == Some(edge);
+                        // 已经分给别的电脑的那一边不能再选
+                        if ui.add_enabled(!taken.contains(&edge), egui::RadioButton::new(selected, label)).clicked() {
+                            self.slots[i].1 = Some(edge);
+                        }
+                    }
+                    if ui.add(egui::RadioButton::new(self.slots[i].1.is_none(), "没有这台")).clicked() {
+                        self.slots[i].1 = None;
+                    }
+                });
+            });
+        }
+
+        if self.mode == Mode::Setup {
+            ui.separator();
+            ui.checkbox(&mut self.wiz_autostart, "开机时自动运行 easyflow");
+            #[cfg(target_os = "macos")]
+            {
+                ui.checkbox(&mut self.wiz_reverse, "反转鼠标滚轮方向（和 Windows 一致，触控板不受影响）");
+                ui.label(RichText::new("需要在 系统设置 → 隐私与安全性 → 辅助功能 里允许 easyflow。").weak());
+            }
+        }
+
+        ui.add_space(6.0);
+        self.status_line(ui);
+        let any = self.slots.iter().any(|(_, e)| e.is_some());
+        ui.horizontal(|ui| {
+            if ui.add_enabled(any, egui::Button::new("保存")).clicked() {
+                match self.save_wizard() {
+                    Ok(()) => {
+                        self.status = None;
+                        if self.mode == Mode::Setup {
+                            self.screen = Screen::Done;
+                        } else {
+                            let (form, _) = load_form();
+                            self.form = form;
+                            self.status = Some((false, "屏幕边缘已更新，马上生效。".into()));
+                            self.screen = Screen::Settings;
+                        }
+                    }
+                    Err(e) => self.status = Some((true, e)),
+                }
+            }
+            let back = if self.mode == Mode::Setup { "取消" } else { "返回" };
+            if ui.button(back).clicked() {
+                self.leave_wizard(ui.ctx());
+            }
+        });
+        if !any && !self.slots.is_empty() {
+            ui.label(RichText::new("至少要给一台电脑选一个边。").weak());
+        }
+        if self.slots.is_empty() {
+            ui.label(RichText::new("这个鼠标只有一个通道，没有其它电脑可设置。").weak());
+        }
+    }
+
+    fn ui_done(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(30.0);
+        ui.heading("设置完成！");
+        ui.add_space(8.0);
+        #[cfg(windows)]
+        let place = "屏幕右下角的托盘（可能收在“^”里）";
+        #[cfg(target_os = "macos")]
+        let place = "屏幕顶部的菜单栏";
+        ui.label(format!("easyflow 会在{place}里运行。"));
+        ui.label("把光标推到你设置的屏幕边缘，停留一下，鼠标就会切换到对应的电脑。");
+        ui.label("以后想改设置，点图标里的“设置…”。");
+        ui.add_space(14.0);
+        if ui.button("完成").clicked() {
+            Self::close(ui.ctx());
+        }
+    }
+
+    fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading("easyflow 设置");
+        ui.add_space(2.0);
+
+        // ---- 屏幕边缘
+        ui.group(|ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("屏幕边缘").strong());
+            match config::load(None) {
+                Ok(c) => {
+                    if let Some(me) = c.self_channel {
+                        ui.label(format!("这台电脑 = 通道 {me}"));
+                    }
+                    for (edge, ch) in &c.edges {
+                        let name = EDGES.iter().find(|(e, _)| e == edge).map_or("", |(_, n)| *n);
+                        ui.label(format!("光标推到屏幕{name} → 切换到通道 {ch}"));
+                    }
+                }
+                Err(e) => {
+                    ui.label(RichText::new(e).color(RED));
+                }
+            }
+            if ui.button("重新识别鼠标，修改屏幕边缘…").clicked() {
+                self.status = None;
+                self.start_scan(ui.ctx());
+            }
+        });
+
+        // ---- 通用
+        ui.group(|ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("通用").strong());
+            ui.checkbox(&mut self.form.autostart, "开机自动运行");
+            #[cfg(target_os = "macos")]
+            {
+                ui.checkbox(&mut self.form.reverse, "反转鼠标滚轮方向（和 Windows 一致，触控板不受影响）");
+                ui.label(RichText::new("需要在 系统设置 → 隐私与安全性 → 辅助功能 里允许 easyflow。").weak());
+            }
+        });
+
+        // ---- 在线检查
+        ui.group(|ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("睡眠 / 关机保护（检查对方是否在线）").strong());
+            ui.label(
+                RichText::new(
+                    "切换前先确认对方的 easyflow 在运行，避免把鼠标切到已经睡眠 / 关机的电脑上。每台电脑都要开启，并且设置一样。",
+                )
+                .weak(),
+            );
+            ui.checkbox(&mut self.form.peer_check, "开启在线检查");
+            ui.add_enabled_ui(self.form.peer_check, |ui| {
+                ui.checkbox(&mut self.form.force_switch, "对方没响应时，按住边缘一会儿可以强制切换");
+                ui.label("分组名（只是个标签，不是密码，也不加密；在公司、宿舍等共用网络里建议填一个）：");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.form.group)
+                        .hint_text("留空即可")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.label("对方电脑地址（IP 或主机名，多个用逗号或空格隔开）：");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.form.hosts)
+                        .hint_text("留空 = 在局域网里广播")
+                        .desired_width(f32::INFINITY),
+                );
+            });
+        });
+
+        ui.add_space(4.0);
+        self.status_line(ui);
+        ui.horizontal(|ui| {
+            if ui.button("保存").clicked() {
+                self.status = Some(match self.save_settings() {
+                    Ok(()) => (false, "已保存，马上生效。".into()),
+                    Err(e) => (true, e),
+                });
+            }
+            if ui.button("关闭").clicked() {
+                Self::close(ui.ctx());
+            }
+            if ui.button("打开配置文件").clicked() {
+                if let Err(e) = open_config_file() {
+                    self.status = Some((true, e));
+                }
+            }
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if matches!(self.screen, Screen::Scan) && self.scan.is_none() {
+            self.start_scan(ui.ctx());
+        }
+        self.poll_scan();
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                // 各界面的按钮可能会改 self.screen，所以先复制一份再分派
+                match self.screen.clone() {
+                    Screen::Scan => self.ui_scan(ui),
+                    Screen::NotFound(msg) => self.ui_not_found(ui, &msg),
+                    Screen::Assign => self.ui_assign(ui),
+                    Screen::Done => self.ui_done(ui),
+                    Screen::Settings => self.ui_settings(ui),
+                }
+            });
+        });
+    }
+}

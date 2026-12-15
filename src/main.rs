@@ -13,6 +13,8 @@ mod peers;
 mod platform;
 #[cfg(target_os = "macos")]
 mod scroll_mac;
+#[cfg(any(windows, target_os = "macos"))]
+mod ui;
 mod watch;
 
 use config::{Config, Edge};
@@ -25,6 +27,7 @@ easyflow - 贴屏幕边缘切换罗技 Easy-Switch 设备（不需要 Logi Optio
 
 用法:
   easyflow                         双击即可（向导 + 托盘/菜单栏图标）
+  easyflow settings                打开设置窗口（Windows / macOS）
   easyflow setup                   命令行向导（不想用图形界面时）
   easyflow list                    列出支持 Easy-Switch 的设备及其当前通道
   easyflow switch <通道>           立即把所有设备切到指定通道（1/2/3）
@@ -45,7 +48,10 @@ fn main() {
         #[cfg(windows)]
         gui::error_box(&e);
         #[cfg(target_os = "macos")]
-        if matches!(std::env::args().nth(1).as_deref(), None | Some("tray")) {
+        if matches!(
+            std::env::args().nth(1).as_deref(),
+            None | Some("tray" | "settings" | "ui-setup" | "ui-settings")
+        ) {
             gui::error_box(&e);
         }
         std::process::exit(1);
@@ -72,6 +78,13 @@ fn run() -> Result<(), String> {
     }
 
     hidpp::VERBOSE.store(verbose, std::sync::atomic::Ordering::Relaxed);
+    // 设置 / 向导窗口（egui）：自己管理 DPI，所以放在 platform::init() 之前
+    #[cfg(any(windows, target_os = "macos"))]
+    match cmd.as_deref() {
+        Some("settings" | "ui-settings") => return ui::run(ui::Mode::Settings),
+        Some("ui-setup") => return ui::run(ui::Mode::Setup),
+        _ => {}
+    }
     platform::init();
     match cmd.as_deref() {
         // 双击 / 开机自启：图形界面
