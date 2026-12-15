@@ -185,6 +185,21 @@ impl ClipHub {
                     stream.write_all(msg.as_bytes()).map_err(|e| e.to_string())?;
                 }
             }
+        } else if let Some(id) = cmd.strip_prefix("TEXT ") {
+            // 悬停看全文：OK <字节数>\n 再跟 UTF-8
+            let id: u64 = id.trim().parse().map_err(|_| "TEXT 需要数字 id".to_string())?;
+            match self.text_id(id) {
+                Ok(text) => {
+                    let bytes = text.as_bytes();
+                    let head = format!("OK {}\n", bytes.len());
+                    stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+                    stream.write_all(bytes).map_err(|e| e.to_string())?;
+                }
+                Err(e) => {
+                    let msg = format!("ERR {e}\n");
+                    stream.write_all(msg.as_bytes()).map_err(|e| e.to_string())?;
+                }
+            }
         } else {
             stream.write_all(b"ERR unknown\n").map_err(|e| e.to_string())?;
         }
@@ -231,6 +246,15 @@ impl ClipHub {
         match &e.payload {
             Payload::Image { width, height, rgba } => Ok(downscale_rgba(*width, *height, rgba, 120)),
             Payload::Text(_) => Err("不是图片".into()),
+        }
+    }
+
+    fn text_id(&self, id: u64) -> Result<String, String> {
+        let h = self.history.lock().unwrap();
+        let e = h.entries.iter().find(|e| e.id == id).ok_or("找不到这条记录")?;
+        match &e.payload {
+            Payload::Text(t) => Ok(t.clone()),
+            Payload::Image { width, height, .. } => Ok(format!("图片 {width}×{height}")),
         }
     }
 
@@ -347,6 +371,28 @@ pub fn api_paste(id: u64) -> Result<(), String> {
         Ok(())
     } else {
         Err(resp.strip_prefix("ERR ").unwrap_or(resp).to_string())
+    }
+}
+
+/// 拉取完整文字（或图片尺寸说明），供历史窗口悬停显示
+pub fn api_text(id: u64) -> Result<String, String> {
+    let mut stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], API_PORT)), Duration::from_secs(2))
+        .map_err(|_| "无法连接剪切板历史".to_string())?;
+    write!(stream, "TEXT {id}\n").map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(stream);
+    let mut head = String::new();
+    reader.read_line(&mut head).map_err(|e| e.to_string())?;
+    let head = head.trim_end();
+    if let Some(rest) = head.strip_prefix("OK ") {
+        let n: usize = rest.parse().map_err(|e| format!("{e}"))?;
+        if n > MAX_BYTES {
+            return Err("内容过大".into());
+        }
+        let mut buf = vec![0u8; n];
+        reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        String::from_utf8(buf).map_err(|e| e.to_string())
+    } else {
+        Err(head.strip_prefix("ERR ").unwrap_or(head).to_string())
     }
 }
 

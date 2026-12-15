@@ -43,19 +43,26 @@ fn ensure_child(
                 return Ok(());
             }
         }
+        // 设置 / 历史可能是托盘或另一个面板开的：按标题找已有窗口，避免重复开
+        if focus_window_by_title(title) {
+            return Ok(());
+        }
         *c = Some(spawn(arg)?);
         Ok(())
     })
 }
 
+const SETTINGS_TITLE: &str = "easyflow 设置";
+const HISTORY_TITLE: &str = "easyflow 剪切板历史";
+
 /// 打开设置窗口；已打开则提到前台
 pub fn open_settings() -> Result<(), String> {
-    ensure_child(&SETTINGS_CHILD, "ui-settings", "easyflow")
+    ensure_child(&SETTINGS_CHILD, "ui-settings", SETTINGS_TITLE)
 }
 
 /// 打开剪切板历史；已打开则提到前台
 pub fn open_history() -> Result<(), String> {
-    ensure_child(&HISTORY_CHILD, "ui-history", "easyflow 剪切板历史")
+    ensure_child(&HISTORY_CHILD, "ui-history", HISTORY_TITLE)
 }
 
 #[cfg(windows)]
@@ -71,53 +78,123 @@ fn allow_foreground(pid: u32) {
 fn focus_window(pid: u32, _title: &str) {
     #[cfg(windows)]
     {
-        type Hwnd = *mut std::ffi::c_void;
-        struct Find {
-            pid: u32,
-            hwnd: Hwnd,
-        }
-        #[link(name = "user32")]
-        extern "system" {
-            fn EnumWindows(cb: Option<unsafe extern "system" fn(Hwnd, isize) -> i32>, p: isize) -> i32;
-            fn GetWindowThreadProcessId(h: Hwnd, pid: *mut u32) -> u32;
-            fn IsWindowVisible(h: Hwnd) -> i32;
-            fn GetWindow(h: Hwnd, cmd: u32) -> Hwnd;
-            fn ShowWindow(h: Hwnd, cmd: i32) -> i32;
-            fn SetForegroundWindow(h: Hwnd) -> i32;
-        }
-        // 按子进程 PID 找可见的顶层窗口（设置窗口标题也叫 easyflow，不能用 FindWindow，会撞上托盘隐藏窗）
-        unsafe extern "system" fn each(h: Hwnd, p: isize) -> i32 {
-            let find = &mut *(p as *mut Find);
-            let mut wpid = 0u32;
-            GetWindowThreadProcessId(h, &mut wpid);
-            if wpid != find.pid || IsWindowVisible(h) == 0 {
-                return 1;
-            }
-            if !GetWindow(h, 4).is_null() {
-                // GW_OWNER：有 owner 的不是主窗口
-                return 1;
-            }
-            find.hwnd = h;
-            0
-        }
-        let mut find = Find { pid, hwnd: std::ptr::null_mut() };
-        unsafe {
-            EnumWindows(Some(each), &mut find as *mut _ as isize);
-            if find.hwnd.is_null() {
-                return;
-            }
-            allow_foreground(pid);
-            ShowWindow(find.hwnd, 9); // SW_RESTORE
-            SetForegroundWindow(find.hwnd);
+        if let Some((hwnd, _)) = find_hwnd(Some(pid), None) {
+            bring_hwnd(hwnd, pid);
         }
     }
     #[cfg(target_os = "macos")]
     {
-        // 用 System Events 把该进程设为前台（不新开窗口）
         let script = format!(
             "tell application \"System Events\" to set frontmost of first process whose unix id is {pid} to true"
         );
         let _ = Command::new("osascript").args(["-e", &script]).status();
+    }
+}
+
+/// 按窗口标题找已打开的设置 / 历史（跨进程，面板之间互开时用）
+fn focus_window_by_title(title: &str) -> bool {
+    #[cfg(windows)]
+    {
+        if let Some((hwnd, pid)) = find_hwnd(None, Some(title)) {
+            bring_hwnd(hwnd, pid);
+            return true;
+        }
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let esc = title.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "tell application \"System Events\"\n\
+               set frontmost of first process whose name is \"easyflow\" to true\n\
+               try\n\
+                 perform action \"AXRaise\" of (first window of process \"easyflow\" whose name is \"{esc}\")\n\
+                 return true\n\
+               end try\n\
+               return false\n\
+             end tell"
+        );
+        Command::new("osascript")
+            .args(["-e", &script])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = title;
+        false
+    }
+}
+
+#[cfg(windows)]
+fn find_hwnd(pid: Option<u32>, title: Option<&str>) -> Option<(*mut std::ffi::c_void, u32)> {
+    type Hwnd = *mut std::ffi::c_void;
+    struct Find {
+        pid: Option<u32>,
+        title: Option<Vec<u16>>,
+        hwnd: Hwnd,
+        found_pid: u32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(cb: Option<unsafe extern "system" fn(Hwnd, isize) -> i32>, p: isize) -> i32;
+        fn GetWindowThreadProcessId(h: Hwnd, pid: *mut u32) -> u32;
+        fn IsWindowVisible(h: Hwnd) -> i32;
+        fn GetWindow(h: Hwnd, cmd: u32) -> Hwnd;
+        fn GetWindowTextW(h: Hwnd, buf: *mut u16, n: i32) -> i32;
+    }
+    unsafe extern "system" fn each(h: Hwnd, p: isize) -> i32 {
+        let find = &mut *(p as *mut Find);
+        if IsWindowVisible(h) == 0 || !GetWindow(h, 4).is_null() {
+            return 1;
+        }
+        let mut wpid = 0u32;
+        GetWindowThreadProcessId(h, &mut wpid);
+        if let Some(want) = find.pid {
+            if wpid != want {
+                return 1;
+            }
+        }
+        if let Some(want) = &find.title {
+            let mut buf = vec![0u16; 512];
+            let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+            if n <= 0 || buf[..n as usize] != want[..] {
+                return 1;
+            }
+        }
+        find.hwnd = h;
+        find.found_pid = wpid;
+        0
+    }
+    let title_w = title.map(|t| t.encode_utf16().collect::<Vec<u16>>());
+    let mut find = Find {
+        pid,
+        title: title_w,
+        hwnd: std::ptr::null_mut(),
+        found_pid: 0,
+    };
+    unsafe {
+        EnumWindows(Some(each), &mut find as *mut _ as isize);
+    }
+    if find.hwnd.is_null() {
+        None
+    } else {
+        Some((find.hwnd, find.found_pid))
+    }
+}
+
+#[cfg(windows)]
+fn bring_hwnd(hwnd: *mut std::ffi::c_void, pid: u32) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindow(h: *mut std::ffi::c_void, cmd: i32) -> i32;
+        fn SetForegroundWindow(h: *mut std::ffi::c_void) -> i32;
+    }
+    unsafe {
+        allow_foreground(pid);
+        ShowWindow(hwnd, 9); // SW_RESTORE
+        SetForegroundWindow(hwnd);
     }
 }
 
@@ -139,7 +216,6 @@ pub enum Mode {
     History,
 }
 
-const TITLE: &str = "easyflow";
 const EDGES: [(Edge, &str); 4] = [(Edge::Left, "左边"), (Edge::Right, "右边"), (Edge::Top, "上边"), (Edge::Bottom, "下边")];
 
 const RED: Color32 = Color32::from_rgb(214, 69, 65);
@@ -153,15 +229,21 @@ pub fn run(mode: Mode) -> Result<(), String> {
     let configured = config::load(None).map(|c| !c.edges.is_empty()).unwrap_or(false);
     let mode = if configured { mode } else { Mode::Setup };
 
+    let title = if mode == Mode::Setup {
+        "easyflow 设置向导"
+    } else {
+        SETTINGS_TITLE
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([580.0, 660.0])
-            .with_min_inner_size([480.0, 420.0]),
+            .with_min_inner_size([480.0, 420.0])
+            .with_title(title),
         centered: true,
         ..Default::default()
     };
     eframe::run_native(
-        TITLE,
+        title,
         options,
         Box::new(move |cc| {
             style(&cc.egui_ctx);
@@ -176,12 +258,12 @@ fn run_history() -> Result<(), String> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([520.0, 560.0])
             .with_min_inner_size([400.0, 360.0])
-            .with_title("easyflow 剪切板历史"),
+            .with_title(HISTORY_TITLE),
         centered: true,
         ..Default::default()
     };
     eframe::run_native(
-        "easyflow 剪切板历史",
+        HISTORY_TITLE,
         options,
         Box::new(|cc| {
             style(&cc.egui_ctx);
@@ -195,6 +277,8 @@ struct HistoryApp {
     items: Vec<clip::HistItem>,
     /// 图片缩略图纹理，按历史 id 缓存
     thumbs: HashMap<u64, TextureHandle>,
+    /// 悬停全文缓存
+    tips: HashMap<u64, String>,
     error: Option<String>,
     status: Option<(bool, String)>,
     last_fetch: Instant,
@@ -205,6 +289,7 @@ impl HistoryApp {
         let mut s = Self {
             items: Vec::new(),
             thumbs: HashMap::new(),
+            tips: HashMap::new(),
             error: None,
             status: None,
             last_fetch: Instant::now() - Duration::from_secs(60),
@@ -220,14 +305,33 @@ impl HistoryApp {
                 self.error = None;
                 let keep: std::collections::HashSet<u64> = self.items.iter().map(|i| i.id).collect();
                 self.thumbs.retain(|id, _| keep.contains(id));
+                self.tips.retain(|id, _| keep.contains(id));
             }
             Err(e) => {
                 self.items.clear();
                 self.thumbs.clear();
+                self.tips.clear();
                 self.error = Some(e);
             }
         }
         self.last_fetch = Instant::now();
+    }
+
+    fn tip_for(&mut self, id: u64, fallback: &str) -> String {
+        if let Some(t) = self.tips.get(&id) {
+            return t.clone();
+        }
+        let t = clip::api_text(id).unwrap_or_else(|_| fallback.to_string());
+        // 过长时 tooltip 仍可读，截一段并标明还有更多
+        let tip = if t.chars().count() > 4000 {
+            let mut s: String = t.chars().take(4000).collect();
+            s.push_str("\n…");
+            s
+        } else {
+            t
+        };
+        self.tips.insert(id, tip.clone());
+        tip
     }
 
     fn ensure_thumbs(&mut self, ctx: &egui::Context) {
@@ -260,6 +364,11 @@ impl eframe::App for HistoryApp {
                     if ui.button("关闭").clicked() {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
+                    if ui.button("设置…").clicked() {
+                        if let Err(e) = open_settings() {
+                            self.status = Some((true, e));
+                        }
+                    }
                     if ui.button("刷新").clicked() {
                         self.refresh();
                     }
@@ -281,32 +390,45 @@ impl eframe::App for HistoryApp {
             }
 
             let mut paste_id = None;
+            let items = self.items.clone();
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                for it in &self.items {
+                for it in &items {
                     let thumb = self.thumbs.get(&it.id).cloned();
                     let row = egui::Frame::group(ui.style()).inner_margin(egui::Margin::symmetric(10, 8));
                     row.show(ui, |ui| {
+                        // horizontal 按内容定高；文字宽度预留按钮，避免重叠或被 ScrollArea 撑满整窗
                         ui.horizontal(|ui| {
                             if let Some(tex) = thumb {
-                                // 最长边约 72，保持比例
                                 let size = tex.resolution_vec2();
-                                let scale = 72.0 / size.x.max(size.y).max(1.0);
+                                let scale = 56.0 / size.x.max(size.y).max(1.0);
                                 ui.image((tex.id(), size * scale));
                             }
+                            let text_w = (ui.available_width() - 68.0).max(40.0);
                             ui.vertical(|ui| {
-                                ui.set_min_width((ui.available_width() - 72.0).max(80.0));
-                                if it.kind == "图片" {
-                                    ui.label(RichText::new(format!("图片 {}", it.preview)).strong());
+                                ui.set_width(text_w);
+                                let title = if it.kind == "图片" {
+                                    format!("图片 {}", it.preview)
                                 } else {
-                                    ui.label(RichText::new(&it.preview).strong());
+                                    it.preview.clone()
+                                };
+                                // 不用 Label::truncate()：它自带一层悬停提示，再叠加 on_hover 会「多层」
+                                let resp = ui.add(
+                                    egui::Label::new(RichText::new(&title).strong()).sense(egui::Sense::hover()),
+                                );
+                                if resp.hovered() {
+                                    let tip = self.tip_for(it.id, &title);
+                                    resp.on_hover_ui(|ui| {
+                                        ui.set_max_width(420.0);
+                                        ui.label(tip);
+                                    });
                                 }
-                                ui.label(RichText::new(format!("{} · {}", it.source, it.kind)).small().weak());
+                                ui.label(
+                                    RichText::new(format!("{} · {}", it.source, it.kind)).small().weak(),
+                                );
                             });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("复制").clicked() {
-                                    paste_id = Some(it.id);
-                                }
-                            });
+                            if ui.button("复制").clicked() {
+                                paste_id = Some(it.id);
+                            }
                         });
                     });
                     ui.add_space(4.0);
@@ -843,6 +965,11 @@ impl App {
                     Ok(()) => (false, "已保存。".into()),
                     Err(e) => (true, e),
                 });
+            }
+            if ui.button("剪切板历史…").clicked() {
+                if let Err(e) = open_history() {
+                    self.status = Some((true, e));
+                }
             }
             if ui.button("关闭").clicked() {
                 Self::close(ui.ctx());
