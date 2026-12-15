@@ -171,52 +171,60 @@ impl eframe::App for HistoryApp {
         ui.ctx().request_repaint_after(Duration::from_millis(500));
 
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("剪切板历史");
-            ui.label(RichText::new("最多约 40 条，退出清空。点「写入剪切板」即可粘贴。").weak());
             ui.horizontal(|ui| {
-                if ui.button("刷新").clicked() {
-                    self.refresh();
-                }
-                if ui.button("关闭").clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+                ui.heading("剪切板历史");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("关闭").clicked() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if ui.button("刷新").clicked() {
+                        self.refresh();
+                    }
+                });
             });
+            ui.label(RichText::new("本机始终记录；开启同步后也会记下对面发来的。最多约 40 条，退出清空。").weak());
             if let Some(err) = &self.error {
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.label(RichText::new(err).color(RED));
                 return;
             }
             if let Some((is_err, text)) = &self.status {
                 ui.label(RichText::new(text).color(if *is_err { RED } else { GREEN }));
             }
-            ui.separator();
+            ui.add_space(4.0);
             if self.items.is_empty() {
-                ui.label("暂无记录。复制文字，或从对面切换过来后再看。");
+                ui.label("暂无记录。");
                 return;
             }
+
+            let mut paste_id = None;
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                let mut paste_id = None;
                 for it in &self.items {
-                    ui.group(|ui| {
-                        ui.set_width(ui.available_width());
+                    let row = egui::Frame::group(ui.style()).inner_margin(egui::Margin::symmetric(10, 8));
+                    row.show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&it.source).strong());
-                            ui.label(RichText::new(&it.kind).weak());
+                            ui.vertical(|ui| {
+                                ui.set_min_width((ui.available_width() - 72.0).max(80.0));
+                                ui.label(RichText::new(&it.preview).strong());
+                                ui.label(RichText::new(format!("{} · {}", it.source, it.kind)).small().weak());
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("复制").clicked() {
+                                    paste_id = Some(it.id);
+                                }
+                            });
                         });
-                        ui.label(&it.preview);
-                        if ui.button("写入剪切板").clicked() {
-                            paste_id = Some(it.id);
-                        }
                     });
-                }
-                if let Some(id) = paste_id {
-                    self.status = Some(match clip::api_paste(id) {
-                        Ok(()) => (false, "已写入剪切板。".into()),
-                        Err(e) => (true, e),
-                    });
-                    self.refresh();
+                    ui.add_space(4.0);
                 }
             });
+            if let Some(id) = paste_id {
+                self.status = Some(match clip::api_paste(id) {
+                    Ok(()) => (false, "已复制。".into()),
+                    Err(e) => (true, e),
+                });
+                self.refresh();
+            }
         });
     }
 }
@@ -611,7 +619,7 @@ impl App {
             ui.add_enabled_ui(self.form.peer_check, |ui| {
                 ui.checkbox(&mut self.form.force_switch, "对面没响应时允许强制切换");
             });
-            ui.checkbox(&mut self.form.clipboard_sync, "切换时同步剪切板（并启用历史）");
+            ui.checkbox(&mut self.form.clipboard_sync, "切换时同步剪切板到对面");
             ui.add_enabled_ui(self.form.peer_check || self.form.clipboard_sync, |ui| {
                 ui.label("分组名");
                 ui.add(

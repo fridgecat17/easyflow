@@ -1,8 +1,7 @@
-//! 局域网剪切板同步（文字 + 图片）+ 本机历史记录。
+//! 本机剪切板历史 + 可选的局域网同步（文字 / 图片）。
 //!
-//! - 贴边切换时经 TCP 发给目标电脑（端口 [`PORT`]）
-//! - 本机复制、对面同步过来的都会记入内存历史（约 40 条，重启清空）
-//! - 历史窗口通过本机端口 [`API_PORT`] 查询 / 粘贴，不对外网开放
+//! - 托盘运行期间始终记录本机复制（约 40 条，重启清空）；历史窗口走本机 [`API_PORT`]
+//! - 开启 `clipboard_sync` 后才监听 / 发送局域网同步（端口 [`PORT`]）
 
 use crate::peers;
 use arboard::{Clipboard, ImageData};
@@ -13,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// 剪切板同步 TCP（局域网）
+/// 剪切板同步 TCP（局域网，仅开启同步时占用）
 pub const PORT: u16 = 47654;
 /// 历史窗口本机 API（只绑 127.0.0.1）
 pub const API_PORT: u16 = 47655;
@@ -31,6 +30,8 @@ pub struct ClipHub {
     /// 这台电脑自己的通道号（发给对面时带上，历史里显示“通道 N”）
     self_ch: AtomicU8,
     stopped: AtomicBool,
+    /// 局域网接收线程的停止开关；None = 当前没在同步
+    lan_stop: Mutex<Option<Arc<AtomicBool>>>,
     history: Mutex<History>,
     /// 上次已经记入历史的内容指纹，避免重复
     last_fp: AtomicU64,
@@ -57,20 +58,18 @@ enum Payload {
 }
 
 impl ClipHub {
-    /// 开始：局域网接收 + 本机历史 API + 本地剪切板轮询
+    /// 开始本机历史（API + 轮询）。局域网同步需再调 [`Self::set_lan_sync`]。
     pub fn start() -> Option<Arc<ClipHub>> {
-        let sync = TcpListener::bind(("0.0.0.0", PORT)).ok()?;
         let api = TcpListener::bind(("127.0.0.1", API_PORT)).ok()?;
         let hub = Arc::new(ClipHub {
             group: AtomicU64::new(peers::group_hash("")),
             self_ch: AtomicU8::new(0),
             stopped: AtomicBool::new(false),
+            lan_stop: Mutex::new(None),
             history: Mutex::new(History { next_id: 1, entries: VecDeque::new() }),
             last_fp: AtomicU64::new(0),
             ignore_fp: AtomicU64::new(0),
         });
-        let a = hub.clone();
-        std::thread::spawn(move || a.serve_sync(sync));
         let b = hub.clone();
         std::thread::spawn(move || b.serve_api(api));
         let c = hub.clone();
@@ -78,9 +77,9 @@ impl ClipHub {
         Some(hub)
     }
 
-    pub fn stop(&self) {
+    pub fn stop(self: &Arc<Self>) {
         self.stopped.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], PORT)), Duration::from_millis(200));
+        self.set_lan_sync(false);
         let _ = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], API_PORT)), Duration::from_millis(200));
     }
 
@@ -92,10 +91,33 @@ impl ClipHub {
         self.self_ch.store(ch, Ordering::Relaxed);
     }
 
-    fn serve_sync(&self, listener: TcpListener) {
-        while !self.stopped.load(Ordering::Relaxed) {
+    /// 打开 / 关闭局域网接收。关闭后释放 [`PORT`]，不再对外监听。
+    pub fn set_lan_sync(self: &Arc<Self>, on: bool) {
+        let mut slot = self.lan_stop.lock().unwrap();
+        if on {
+            if slot.is_some() {
+                return;
+            }
+            let Ok(listener) = TcpListener::bind(("0.0.0.0", PORT)) else {
+                eprintln!("无法监听剪切板端口 {PORT}，局域网同步接收不可用");
+                return;
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+            *slot = Some(stop.clone());
+            drop(slot);
+            let hub = Arc::clone(self);
+            std::thread::spawn(move || hub.serve_lan(listener, stop));
+        } else if let Some(stop) = slot.take() {
+            stop.store(true, Ordering::Relaxed);
+            drop(slot);
+            let _ = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], PORT)), Duration::from_millis(200));
+        }
+    }
+
+    fn serve_lan(&self, listener: TcpListener, stop: Arc<AtomicBool>) {
+        while !self.stopped.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
             let Ok((mut stream, _)) = listener.accept() else { continue };
-            if self.stopped.load(Ordering::Relaxed) {
+            if self.stopped.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
                 break;
             }
             let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
@@ -198,13 +220,10 @@ impl ClipHub {
     }
 
     fn push_history(&self, from_ch: u8, payload: Payload) {
+        let fp = fingerprint(&payload);
         let mut h = self.history.lock().unwrap();
-        // 与最新一条完全相同则不重复记
-        if let Some(last) = h.entries.back() {
-            if last.from_ch == from_ch && fingerprint(&last.payload) == fingerprint(&payload) {
-                return;
-            }
-        }
+        // 按内容去重：已有相同内容则删掉旧的，再插到最新
+        h.entries.retain(|e| fingerprint(&e.payload) != fp);
         let id = h.next_id;
         h.next_id = h.next_id.wrapping_add(1).max(1);
         h.entries.push_back(Entry { id, from_ch, payload });
@@ -262,7 +281,7 @@ pub struct HistItem {
 /// 向正在运行的托盘进程要历史列表
 pub fn api_list() -> Result<Vec<HistItem>, String> {
     let mut stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], API_PORT)), Duration::from_secs(1))
-        .map_err(|_| "连不上历史服务（需开启剪切板同步，且托盘在运行）".to_string())?;
+        .map_err(|_| "连不上历史服务（请确认托盘 / 菜单栏在运行）".to_string())?;
     stream.write_all(b"LIST\n").map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(stream);
     let mut head = String::new();
@@ -511,14 +530,31 @@ mod tests {
             group: AtomicU64::new(0),
             self_ch: AtomicU8::new(1),
             stopped: AtomicBool::new(false),
+            lan_stop: Mutex::new(None),
             history: Mutex::new(History { next_id: 1, entries: VecDeque::new() }),
             last_fp: AtomicU64::new(0),
             ignore_fp: AtomicU64::new(0),
         };
         hub.push_history(0, Payload::Text("a".into()));
-        hub.push_history(0, Payload::Text("a".into())); // 重复
-        hub.push_history(2, Payload::Text("a".into())); // 来源不同，保留
-        assert_eq!(hub.history.lock().unwrap().entries.len(), 2);
+        hub.push_history(0, Payload::Text("a".into())); // 同内容去重
+        assert_eq!(hub.history.lock().unwrap().entries.len(), 1);
+        hub.push_history(2, Payload::Text("a".into())); // 同内容换来源：仍一条，来源更新
+        {
+            let h = hub.history.lock().unwrap();
+            assert_eq!(h.entries.len(), 1);
+            assert_eq!(h.entries.back().unwrap().from_ch, 2);
+        }
+        hub.push_history(0, Payload::Text("b".into()));
+        hub.push_history(0, Payload::Text("a".into())); // a 再出现：提到最新，仍不重复
+        {
+            let h = hub.history.lock().unwrap();
+            assert_eq!(h.entries.len(), 2);
+            assert_eq!(h.entries.back().unwrap().from_ch, 0);
+            match &h.entries.back().unwrap().payload {
+                Payload::Text(t) => assert_eq!(t, "a"),
+                _ => panic!("expected text"),
+            }
+        }
         for i in 0..50 {
             hub.push_history(0, Payload::Text(format!("x{i}")));
         }

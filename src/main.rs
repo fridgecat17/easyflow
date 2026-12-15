@@ -30,7 +30,7 @@ easyflow - 贴屏幕边缘切换罗技 Easy-Switch 设备（不需要 Logi Optio
 用法:
   easyflow                         双击即可（向导 + 托盘/菜单栏图标）
   easyflow settings                打开设置窗口（Windows / macOS）
-  easyflow ui-history              打开剪切板历史（需先开启剪切板同步）
+  easyflow ui-history              打开剪切板历史
   easyflow setup                   命令行向导（不想用图形界面时）
   easyflow list                    列出支持 Easy-Switch 的设备及其当前通道
   easyflow switch <通道>           立即把所有设备切到指定通道（1/2/3）

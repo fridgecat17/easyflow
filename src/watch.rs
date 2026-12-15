@@ -53,7 +53,7 @@ pub struct Watcher {
     first: bool,
     /// 局域网心跳；None = 没开启，或端口被占用（此时不做在线检查，直接放行）
     peers: Option<Arc<Peers>>,
-    /// 剪切板 TCP 监听；None = 没开同步，或端口被占用
+    /// 本机剪切板历史（始终开）；局域网同步按配置开关
     #[cfg(any(windows, target_os = "macos"))]
     clip: Option<Arc<ClipHub>>,
     /// 对方没响应时，开始等待强制切换的时刻
@@ -115,26 +115,22 @@ impl Watcher {
 
         #[cfg(any(windows, target_os = "macos"))]
         {
-            if !self.cfg.clipboard_sync {
-                if let Some(c) = self.clip.take() {
-                    c.stop();
-                }
-            } else {
+            // 本机历史始终开；只有 clipboard_sync 才监听局域网端口
+            if self.clip.is_none() {
+                self.clip = ClipHub::start();
                 if self.clip.is_none() {
-                    self.clip = ClipHub::start();
-                    if self.clip.is_none() {
-                        eprintln!("无法监听剪切板端口 {0}，已跳过剪切板同步接收", clip::PORT);
-                    }
+                    eprintln!("无法启动本机剪切板历史（端口 {} 可能被占用）", clip::API_PORT);
                 }
-                if let Some(c) = &self.clip {
-                    c.set_group(&self.cfg.peer_group);
-                    if let Some(ch) = self.cfg.self_channel {
+            }
+            if let Some(c) = &self.clip {
+                c.set_group(&self.cfg.peer_group);
+                c.set_lan_sync(self.cfg.clipboard_sync);
+                if let Some(ch) = self.cfg.self_channel {
+                    c.set_self(ch);
+                } else if let Some(p) = &self.peers {
+                    let ch = p.self_channel();
+                    if ch != 0 {
                         c.set_self(ch);
-                    } else if let Some(p) = &self.peers {
-                        let ch = p.self_channel();
-                        if ch != 0 {
-                            c.set_self(ch);
-                        }
                     }
                 }
             }
