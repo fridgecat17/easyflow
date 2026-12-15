@@ -253,6 +253,7 @@ unsafe fn show_menu(hwnd: Hwnd) {
     AppendMenuW(menu, 0x800, 0, null());
     AppendMenuW(menu, 0, 1, w(if paused { "继续" } else { "暂停" }).as_ptr());
     AppendMenuW(menu, 0, 2, w("设置…").as_ptr());
+    AppendMenuW(menu, 0, 10, w("剪切板历史…").as_ptr());
     AppendMenuW(menu, 0x800, 0, null());
     AppendMenuW(menu, 0, 4, w("退出").as_ptr());
 
@@ -270,6 +271,11 @@ unsafe fn show_menu(hwnd: Hwnd) {
         }
         2 => {
             if let Err(e) = ui::open_settings() {
+                error_box(&e);
+            }
+        }
+        10 => {
+            if let Err(e) = ui::open_history() {
                 error_box(&e);
             }
         }

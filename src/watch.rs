@@ -3,6 +3,8 @@
 use crate::config::{Config, Edge};
 use crate::peers::Peers;
 use crate::{hidpp, platform};
+#[cfg(any(windows, target_os = "macos"))]
+use crate::clip::{self, ClipHub};
 use hidapi::HidApi;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -51,6 +53,9 @@ pub struct Watcher {
     first: bool,
     /// 局域网心跳；None = 没开启，或端口被占用（此时不做在线检查，直接放行）
     peers: Option<Arc<Peers>>,
+    /// 剪切板 TCP 监听；None = 没开同步，或端口被占用
+    #[cfg(any(windows, target_os = "macos"))]
+    clip: Option<Arc<ClipHub>>,
     /// 对方没响应时，开始等待强制切换的时刻
     force_since: Option<Instant>,
     last_probe: Instant,
@@ -68,6 +73,8 @@ impl Watcher {
             quiet_until: Instant::now(),
             first: true,
             peers: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            clip: None,
             force_since: None,
             last_probe: Instant::now() - Duration::from_secs(60),
         };
@@ -83,25 +90,53 @@ impl Watcher {
         self.sync_peers();
     }
 
-    /// 按配置启动 / 停止心跳，并同步自己的通道号
+    /// 按配置启动 / 停止心跳与剪切板监听，并同步自己的通道号
     fn sync_peers(&mut self) {
-        if !self.cfg.peer_check {
-            // 关闭检查：停止收发并释放端口，不再向局域网发任何包
+        // 在线检查或剪切板同步都需要心跳：用来发现“通道 N 在哪个 IP”
+        let need_peers = self.cfg.peer_check || self.cfg.clipboard_sync;
+        if !need_peers {
             if let Some(p) = self.peers.take() {
                 p.stop();
             }
-            return;
-        }
-        if self.peers.is_none() {
-            self.peers = Peers::start();
+        } else {
             if self.peers.is_none() {
-                eprintln!("无法监听心跳端口，已跳过“对方是否在线”的检查");
+                self.peers = Peers::start();
+                if self.peers.is_none() {
+                    eprintln!("无法监听心跳端口，在线检查 / 剪切板同步可能不可用");
+                }
+            }
+            if let Some(p) = &self.peers {
+                p.configure(&self.cfg.peer_group, &self.cfg.peer_hosts);
+                if let Some(ch) = self.cfg.self_channel {
+                    p.set_self(ch);
+                }
             }
         }
-        if let Some(p) = &self.peers {
-            p.configure(&self.cfg.peer_group, &self.cfg.peer_hosts);
-            if let Some(ch) = self.cfg.self_channel {
-                p.set_self(ch);
+
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            if !self.cfg.clipboard_sync {
+                if let Some(c) = self.clip.take() {
+                    c.stop();
+                }
+            } else {
+                if self.clip.is_none() {
+                    self.clip = ClipHub::start();
+                    if self.clip.is_none() {
+                        eprintln!("无法监听剪切板端口 {0}，已跳过剪切板同步接收", clip::PORT);
+                    }
+                }
+                if let Some(c) = &self.clip {
+                    c.set_group(&self.cfg.peer_group);
+                    if let Some(ch) = self.cfg.self_channel {
+                        c.set_self(ch);
+                    } else if let Some(p) = &self.peers {
+                        let ch = p.self_channel();
+                        if ch != 0 {
+                            c.set_self(ch);
+                        }
+                    }
+                }
             }
         }
     }
@@ -129,7 +164,12 @@ impl Watcher {
         }
         self.last_probe = Instant::now();
         if let Some(ep) = hidpp::discover(&mut self.api, false).first() {
-            p.set_self(ep.cur + 1);
+            let ch = ep.cur + 1;
+            p.set_self(ch);
+            #[cfg(any(windows, target_os = "macos"))]
+            if let Some(c) = &self.clip {
+                c.set_self(ch);
+            }
         }
     }
 
@@ -140,7 +180,36 @@ impl Watcher {
         if let Some((edge, ch, forced)) = self.step(hit, Instant::now()) {
             let how = if forced { "（强制）" } else { "" };
             println!("光标贴住 {} 边 -> 切换到通道 {ch}{how}", edge.name());
+            self.push_clipboard(ch);
             do_switch(&mut self.api, ch, &self.cfg.only, self.verbose);
+        }
+    }
+
+    /// 切换前把本机剪切板推给目标通道（不阻塞切换；还不知道对方地址时安静跳过）
+    fn push_clipboard(&self, ch: u8) {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            if !self.cfg.clipboard_sync {
+                return;
+            }
+            let Some(peers) = &self.peers else { return };
+            let Some(addr) = peers.addr_of(ch) else {
+                eprintln!("剪切板同步：还不知道通道 {ch} 的地址（等对方 easyflow 先发一次心跳）");
+                return;
+            };
+            let group = self.cfg.peer_group.clone();
+            let ip = addr.ip();
+            let from = self.cfg.self_channel.unwrap_or_else(|| peers.self_channel());
+            if let Some(c) = &self.clip {
+                if from != 0 {
+                    c.set_self(from);
+                }
+            }
+            std::thread::spawn(move || clip::push_to(ip, &group, from));
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = ch;
         }
     }
 

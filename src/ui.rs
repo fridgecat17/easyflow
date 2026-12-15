@@ -1,9 +1,10 @@
-//! 设置 / 向导窗口（egui），Windows 和 macOS 用同一套界面。
+//! 设置 / 向导 / 剪切板历史窗口（egui），Windows 和 macOS 用同一套界面。
 //!
-//! 窗口跑在 easyflow 自己的子进程里（`easyflow ui-setup` / `ui-settings`）：
-//! 托盘 / 菜单栏进程继续用各自的原生代码，互不干扰；窗口把结果写进配置文件，
-//! 托盘 / 菜单栏进程发现配置文件变了会自动重新加载。
+//! 窗口跑在 easyflow 自己的子进程里（`easyflow ui-setup` / `ui-settings` / `ui-history`）：
+//! 托盘 / 菜单栏进程继续用各自的原生代码，互不干扰；设置写入配置文件后自动生效，
+//! 剪切板历史则通过本机端口向托盘进程查询。
 
+use crate::clip;
 use crate::config::{self, Edge};
 use crate::{hidpp, platform};
 use eframe::egui::{self, Color32, RichText};
@@ -11,11 +12,13 @@ use hidapi::HidApi;
 use std::cell::RefCell;
 use std::process::{Child, Command};
 use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------- 托盘 / 菜单栏进程这一侧：打开窗口
 
 thread_local! {
-    static CHILD: RefCell<Option<Child>> = const { RefCell::new(None) };
+    static SETTINGS_CHILD: RefCell<Option<Child>> = const { RefCell::new(None) };
+    static HISTORY_CHILD: RefCell<Option<Child>> = const { RefCell::new(None) };
 }
 
 fn spawn(arg: &str) -> Result<Child, String> {
@@ -29,21 +32,30 @@ fn spawn(arg: &str) -> Result<Child, String> {
         }
         unsafe { AllowSetForegroundWindow(u32::MAX) }; // ASFW_ANY
     }
-    Command::new(exe).arg(arg).spawn().map_err(|e| format!("无法打开设置窗口：{e}"))
+    Command::new(exe).arg(arg).spawn().map_err(|e| format!("无法打开窗口：{e}"))
 }
 
-/// 打开设置窗口；已经开着就什么都不做
-pub fn open_settings() -> Result<(), String> {
-    CHILD.with(|c| {
+fn ensure_child(slot: &'static std::thread::LocalKey<RefCell<Option<Child>>>, arg: &str) -> Result<(), String> {
+    slot.with(|c| {
         let mut c = c.borrow_mut();
         if let Some(child) = c.as_mut() {
             if matches!(child.try_wait(), Ok(None)) {
                 return Ok(());
             }
         }
-        *c = Some(spawn("ui-settings")?);
+        *c = Some(spawn(arg)?);
         Ok(())
     })
+}
+
+/// 打开设置窗口；已经开着就什么都不做
+pub fn open_settings() -> Result<(), String> {
+    ensure_child(&SETTINGS_CHILD, "ui-settings")
+}
+
+/// 打开剪切板历史窗口
+pub fn open_history() -> Result<(), String> {
+    ensure_child(&HISTORY_CHILD, "ui-history")
 }
 
 /// 第一次运行：打开向导窗口并等它关闭。返回配置是否已经可用（用户中途关掉则为 false）
@@ -60,6 +72,8 @@ pub enum Mode {
     Setup,
     /// 日常设置页
     Settings,
+    /// 剪切板历史（点选一条写回系统剪切板）
+    History,
 }
 
 const TITLE: &str = "easyflow";
@@ -69,6 +83,9 @@ const RED: Color32 = Color32::from_rgb(214, 69, 65);
 const GREEN: Color32 = Color32::from_rgb(46, 160, 90);
 
 pub fn run(mode: Mode) -> Result<(), String> {
+    if mode == Mode::History {
+        return run_history();
+    }
     // 还没有配置（或配置里没有任何边）时，设置页没有意义，先走向导
     let configured = config::load(None).map(|c| !c.edges.is_empty()).unwrap_or(false);
     let mode = if configured { mode } else { Mode::Setup };
@@ -89,6 +106,119 @@ pub fn run(mode: Mode) -> Result<(), String> {
         }),
     )
     .map_err(|e| format!("无法打开窗口：{e}"))
+}
+
+fn run_history() -> Result<(), String> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([520.0, 560.0])
+            .with_min_inner_size([400.0, 360.0])
+            .with_title("easyflow 剪切板历史"),
+        centered: true,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "easyflow 剪切板历史",
+        options,
+        Box::new(|cc| {
+            style(&cc.egui_ctx);
+            Ok(Box::new(HistoryApp::new()))
+        }),
+    )
+    .map_err(|e| format!("无法打开窗口：{e}"))
+}
+
+struct HistoryApp {
+    items: Vec<clip::HistItem>,
+    error: Option<String>,
+    status: Option<(bool, String)>,
+    last_fetch: Instant,
+}
+
+impl HistoryApp {
+    fn new() -> Self {
+        let mut s = Self {
+            items: Vec::new(),
+            error: None,
+            status: None,
+            last_fetch: Instant::now() - Duration::from_secs(60),
+        };
+        s.refresh();
+        s
+    }
+
+    fn refresh(&mut self) {
+        match clip::api_list() {
+            Ok(items) => {
+                self.items = items;
+                self.error = None;
+            }
+            Err(e) => {
+                self.items.clear();
+                self.error = Some(e);
+            }
+        }
+        self.last_fetch = Instant::now();
+    }
+}
+
+impl eframe::App for HistoryApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // 约每秒刷新一次，本机新复制的也会出现
+        if self.last_fetch.elapsed() >= Duration::from_secs(1) {
+            self.refresh();
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.heading("剪切板历史");
+            ui.label(RichText::new("最多约 40 条，退出清空。点「写入剪切板」即可粘贴。").weak());
+            ui.horizontal(|ui| {
+                if ui.button("刷新").clicked() {
+                    self.refresh();
+                }
+                if ui.button("关闭").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            if let Some(err) = &self.error {
+                ui.add_space(8.0);
+                ui.label(RichText::new(err).color(RED));
+                return;
+            }
+            if let Some((is_err, text)) = &self.status {
+                ui.label(RichText::new(text).color(if *is_err { RED } else { GREEN }));
+            }
+            ui.separator();
+            if self.items.is_empty() {
+                ui.label("暂无记录。复制文字，或从对面切换过来后再看。");
+                return;
+            }
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                let mut paste_id = None;
+                for it in &self.items {
+                    ui.group(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&it.source).strong());
+                            ui.label(RichText::new(&it.kind).weak());
+                        });
+                        ui.label(&it.preview);
+                        if ui.button("写入剪切板").clicked() {
+                            paste_id = Some(it.id);
+                        }
+                    });
+                }
+                if let Some(id) = paste_id {
+                    self.status = Some(match clip::api_paste(id) {
+                        Ok(()) => (false, "已写入剪切板。".into()),
+                        Err(e) => (true, e),
+                    });
+                    self.refresh();
+                }
+            });
+        });
+    }
 }
 
 fn style(ctx: &egui::Context) {
@@ -127,6 +257,7 @@ struct Form {
     reverse: bool,
     peer_check: bool,
     force_switch: bool,
+    clipboard_sync: bool,
     group: String,
     hosts: String,
 }
@@ -159,6 +290,7 @@ fn load_form() -> (Form, Option<String>) {
                 reverse: c.reverse_scroll,
                 peer_check: c.peer_check,
                 force_switch: c.force_switch,
+                clipboard_sync: c.clipboard_sync,
                 group: c.peer_group,
                 hosts: c.peer_hosts.join(", "),
             },
@@ -171,6 +303,7 @@ fn load_form() -> (Form, Option<String>) {
                 reverse: false,
                 peer_check: false,
                 force_switch: true,
+                clipboard_sync: false,
                 group: String::new(),
                 hosts: String::new(),
             },
@@ -291,6 +424,7 @@ impl App {
         let f = &self.form;
         config::set_flag("peer_check", f.peer_check)?;
         config::set_flag("force_switch", f.force_switch)?;
+        config::set_flag("clipboard_sync", f.clipboard_sync)?;
         config::set_peer_options(&f.group, &hosts)?;
         #[cfg(target_os = "macos")]
         config::set_flag("reverse_mouse_scroll", f.reverse)?;
@@ -344,7 +478,7 @@ impl App {
             ui.label(RichText::new(format!("这台电脑 = 通道 {}", f.me)).strong());
         }
         ui.separator();
-        ui.label("鼠标的光标推到屏幕哪一边，就切换到对应通道的电脑。请选择其它电脑相对这台电脑的位置：");
+        ui.label("其它电脑相对本机在屏幕的哪一边：");
         ui.add_space(2.0);
 
         for i in 0..self.slots.len() {
@@ -358,7 +492,7 @@ impl App {
             let ch = self.slots[i].0;
             ui.group(|ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(format!("通道 {ch} 的电脑，在这台电脑屏幕的……")).strong());
+                ui.label(RichText::new(format!("通道 {ch}")).strong());
                 ui.horizontal_wrapped(|ui| {
                     for (edge, label) in EDGES {
                         let selected = self.slots[i].1 == Some(edge);
@@ -376,11 +510,10 @@ impl App {
 
         if self.mode == Mode::Setup {
             ui.separator();
-            ui.checkbox(&mut self.wiz_autostart, "开机时自动运行 easyflow");
+            ui.checkbox(&mut self.wiz_autostart, "开机自动运行");
             #[cfg(target_os = "macos")]
             {
-                ui.checkbox(&mut self.wiz_reverse, "反转鼠标滚轮方向（和 Windows 一致，触控板不受影响）");
-                ui.label(RichText::new("需要在 系统设置 → 隐私与安全性 → 辅助功能 里允许 easyflow。").weak());
+                ui.checkbox(&mut self.wiz_reverse, "反转鼠标滚轮（触控板不变，需辅助功能权限）");
             }
         }
 
@@ -397,7 +530,7 @@ impl App {
                         } else {
                             let (form, _) = load_form();
                             self.form = form;
-                            self.status = Some((false, "屏幕边缘已更新，马上生效。".into()));
+                            self.status = Some((false, "已更新。".into()));
                             self.screen = Screen::Settings;
                         }
                     }
@@ -425,9 +558,7 @@ impl App {
         let place = "屏幕右下角的托盘（可能收在“^”里）";
         #[cfg(target_os = "macos")]
         let place = "屏幕顶部的菜单栏";
-        ui.label(format!("easyflow 会在{place}里运行。"));
-        ui.label("把光标推到你设置的屏幕边缘，停留一下，鼠标就会切换到对应的电脑。");
-        ui.label("以后想改设置，点图标里的“设置…”。");
+        ui.label(format!("已在{place}运行。贴边即可切换；改设置点图标里的「设置…」。"));
         ui.add_space(14.0);
         if ui.button("完成").clicked() {
             Self::close(ui.ctx());
@@ -456,7 +587,7 @@ impl App {
                     ui.label(RichText::new(e).color(RED));
                 }
             }
-            if ui.button("重新识别鼠标，修改屏幕边缘…").clicked() {
+            if ui.button("修改边缘…").clicked() {
                 self.status = None;
                 self.start_scan(ui.ctx());
             }
@@ -468,35 +599,30 @@ impl App {
             ui.label(RichText::new("通用").strong());
             ui.checkbox(&mut self.form.autostart, "开机自动运行");
             #[cfg(target_os = "macos")]
-            {
-                ui.checkbox(&mut self.form.reverse, "反转鼠标滚轮方向（和 Windows 一致，触控板不受影响）");
-                ui.label(RichText::new("需要在 系统设置 → 隐私与安全性 → 辅助功能 里允许 easyflow。").weak());
-            }
+            ui.checkbox(&mut self.form.reverse, "反转鼠标滚轮（需辅助功能权限）");
         });
 
-        // ---- 在线检查
+        // ---- 局域网：在线检查 + 剪切板
         ui.group(|ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("睡眠 / 关机保护（检查对方是否在线）").strong());
-            ui.label(
-                RichText::new(
-                    "切换前先确认对方的 easyflow 在运行，避免把鼠标切到已经睡眠 / 关机的电脑上。每台电脑都要开启，并且设置一样。",
-                )
-                .weak(),
-            );
-            ui.checkbox(&mut self.form.peer_check, "开启在线检查");
+            ui.label(RichText::new("局域网").strong());
+            ui.label(RichText::new("需同一局域网，两边都开；不加密，共用网建议填分组名。").weak());
+            ui.checkbox(&mut self.form.peer_check, "在线检查（睡眠 / 关机保护）");
             ui.add_enabled_ui(self.form.peer_check, |ui| {
-                ui.checkbox(&mut self.form.force_switch, "对方没响应时，按住边缘一会儿可以强制切换");
-                ui.label("分组名（只是个标签，不是密码，也不加密；在公司、宿舍等共用网络里建议填一个）：");
+                ui.checkbox(&mut self.form.force_switch, "对面没响应时允许强制切换");
+            });
+            ui.checkbox(&mut self.form.clipboard_sync, "切换时同步剪切板（并启用历史）");
+            ui.add_enabled_ui(self.form.peer_check || self.form.clipboard_sync, |ui| {
+                ui.label("分组名");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.form.group)
-                        .hint_text("留空即可")
+                        .hint_text("可选")
                         .desired_width(f32::INFINITY),
                 );
-                ui.label("对方电脑地址（IP 或主机名，多个用逗号或空格隔开）：");
+                ui.label("对方地址");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.form.hosts)
-                        .hint_text("留空 = 在局域网里广播")
+                        .hint_text("IP/主机名，多个用逗号隔开；空=广播")
                         .desired_width(f32::INFINITY),
                 );
             });
@@ -507,7 +633,7 @@ impl App {
         ui.horizontal(|ui| {
             if ui.button("保存").clicked() {
                 self.status = Some(match self.save_settings() {
-                    Ok(()) => (false, "已保存，马上生效。".into()),
+                    Ok(()) => (false, "已保存。".into()),
                     Err(e) => (true, e),
                 });
             }

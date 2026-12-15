@@ -2,6 +2,8 @@
 // 从终端运行时，platform::attach_console() 会接回父终端，命令行用法不受影响。
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(any(windows, target_os = "macos"))]
+mod clip;
 mod config;
 #[cfg(windows)]
 mod gui;
@@ -28,6 +30,7 @@ easyflow - 贴屏幕边缘切换罗技 Easy-Switch 设备（不需要 Logi Optio
 用法:
   easyflow                         双击即可（向导 + 托盘/菜单栏图标）
   easyflow settings                打开设置窗口（Windows / macOS）
+  easyflow ui-history              打开剪切板历史（需先开启剪切板同步）
   easyflow setup                   命令行向导（不想用图形界面时）
   easyflow list                    列出支持 Easy-Switch 的设备及其当前通道
   easyflow switch <通道>           立即把所有设备切到指定通道（1/2/3）
@@ -50,7 +53,7 @@ fn main() {
         #[cfg(target_os = "macos")]
         if matches!(
             std::env::args().nth(1).as_deref(),
-            None | Some("tray" | "settings" | "ui-setup" | "ui-settings")
+            None | Some("tray" | "settings" | "ui-setup" | "ui-settings" | "ui-history")
         ) {
             gui::error_box(&e);
         }
@@ -83,6 +86,7 @@ fn run() -> Result<(), String> {
     match cmd.as_deref() {
         Some("settings" | "ui-settings") => return ui::run(ui::Mode::Settings),
         Some("ui-setup") => return ui::run(ui::Mode::Setup),
+        Some("ui-history") => return ui::run(ui::Mode::History),
         _ => {}
     }
     platform::init();

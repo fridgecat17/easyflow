@@ -47,6 +47,8 @@ pub struct Config {
     pub peer_group: String,
     /// 对方电脑的地址（IP 或主机名，可带 :端口）。非空时心跳只发给它们，不再广播
     pub peer_hosts: Vec<String>,
+    /// 贴边切换时，把本机剪切板（文字 / 图片）发给目标电脑。默认关闭；两边都要开，且需在同一局域网
+    pub clipboard_sync: bool,
 }
 
 impl Config {
@@ -64,6 +66,7 @@ impl Config {
             force_hold: Duration::from_millis(0),
             peer_group: String::new(),
             peer_hosts: Vec::new(),
+            clipboard_sync: false,
         };
         let mut section = String::new();
 
@@ -116,6 +119,7 @@ impl Config {
                     "force_hold_ms" => cfg.force_hold = Duration::from_millis(num(v, ln)?),
                     "peer_group" => cfg.peer_group = string(v, ln)?,
                     "peer_hosts" => cfg.peer_hosts = str_array(v, ln)?,
+                    "clipboard_sync" => cfg.clipboard_sync = boolean(v, ln)?,
                     "self_channel" => {
                         let ch = num(v, ln)?;
                         if !(1..=9).contains(&ch) {
@@ -171,6 +175,9 @@ pub fn save(me: u8, edges: &[(Edge, u8)]) -> Result<PathBuf, String> {
         }
         if old.peer_check {
             text.push_str("peer_check = true\n");
+        }
+        if old.clipboard_sync {
+            text.push_str("clipboard_sync = true\n");
         }
         if !old.force_switch {
             text.push_str("force_switch = false\n");
@@ -337,6 +344,7 @@ mod tests {
     fn defaults_peer_check_off_and_force_on() {
         let c = Config::parse("[edges]\nleft = 1\n").unwrap();
         assert!(!c.peer_check, "在线检查默认关闭：不开端口、不发包");
+        assert!(!c.clipboard_sync, "剪切板同步默认关闭");
         assert!(c.force_switch && !c.reverse_scroll);
         assert_eq!(c.self_channel, None);
         assert_eq!(c.force_hold, Duration::from_millis(0));

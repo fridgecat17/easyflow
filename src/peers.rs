@@ -40,13 +40,14 @@ pub struct Peers {
     port: u16,
     me: AtomicU8,
     seen: Mutex<[Option<Instant>; 10]>,
+    /// 最近一次收到该通道心跳时的来源地址（用来发剪切板）
+    addrs: Mutex<[Option<SocketAddr>; 10]>,
     settings: Mutex<Settings>,
     /// 置位后收发线程退出，端口随之释放
     stopped: AtomicBool,
 }
 
-#[cfg(test)]
-pub(crate) fn group_hash(s: &str) -> u64 {
+pub fn group_hash(s: &str) -> u64 {
     fnv1a(s)
 }
 
@@ -73,6 +74,7 @@ impl Peers {
             port,
             me: AtomicU8::new(0),
             seen: Mutex::new([None; 10]),
+            addrs: Mutex::new([None; 10]),
             settings: Mutex::new(Settings::default()),
             stopped: AtomicBool::new(false),
         });
@@ -91,8 +93,9 @@ impl Peers {
         let mut s = self.settings.lock().unwrap();
         s.group = fnv1a(group);
         s.hosts = hosts.to_vec();
-        // 分组变了，之前收到的心跳作废
+        // 分组变了，之前收到的心跳和地址作废
         *self.seen.lock().unwrap() = [None; 10];
+        *self.addrs.lock().unwrap() = [None; 10];
     }
 
     /// 设置这台电脑自己的通道号（1~9）
@@ -109,6 +112,11 @@ impl Peers {
     pub fn is_online(&self, ch: u8) -> bool {
         let seen = self.seen.lock().unwrap();
         seen.get(ch as usize).copied().flatten().is_some_and(|t| t.elapsed() < ALIVE)
+    }
+
+    /// 通道 `ch` 最近一次心跳的来源地址（剪切板同步用来连对方）
+    pub fn addr_of(&self, ch: u8) -> Option<SocketAddr> {
+        self.addrs.lock().unwrap().get(ch as usize).copied().flatten()
     }
 
     /// 要发送到的地址：配置了对方地址就只发给它们，否则广播
@@ -155,7 +163,7 @@ impl Peers {
                 }
             }
             // 读超时 500ms，同时起到节拍器的作用
-            if let Ok((n, _)) = sock.recv_from(&mut buf) {
+            if let Ok((n, src)) = sock.recv_from(&mut buf) {
                 if n == LEN && &buf[..9] == MAGIC {
                     let group = u64::from_be_bytes(buf[9..17].try_into().unwrap());
                     let ch = buf[17];
@@ -163,6 +171,7 @@ impl Peers {
                     // 广播会被自己收到，按实例号过滤；分组不同的忽略
                     if from != id && group == self.settings.lock().unwrap().group && (1..=9).contains(&ch) {
                         self.seen.lock().unwrap()[ch as usize] = Some(Instant::now());
+                        self.addrs.lock().unwrap()[ch as usize] = Some(src);
                     }
                 }
             }
@@ -202,6 +211,9 @@ mod tests {
         std::thread::sleep(Duration::from_millis(900));
         assert!(peers.is_online(1), "收到心跳后应在线");
         assert!(!peers.is_online(2), "没收到的通道应离线");
+        let addr = peers.addr_of(1).expect("应记下对方地址");
+        assert_eq!(addr.ip(), std::net::IpAddr::from([127, 0, 0, 1]));
+        assert!(peers.addr_of(2).is_none());
 
         // 垃圾数据 / 非法通道号不能影响状态
         sender.send_to(b"garbage", "127.0.0.1:47710").unwrap();
