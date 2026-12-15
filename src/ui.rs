@@ -487,7 +487,16 @@ impl App {
             self.peer_list = list;
         }
         if self.was_discovering && !self.discovering {
+            let n = self.peer_list.iter().filter(|p| p.online || p.channel != 0).count();
             let _ = self.persist_found_hosts();
+            self.status = Some((
+                false,
+                if n == 0 {
+                    "查找结束，没有找到同组设备。".into()
+                } else {
+                    format!("查找结束，列表里有 {n} 台。")
+                },
+            ));
         }
         self.was_discovering = self.discovering;
     }
