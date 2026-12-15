@@ -181,7 +181,7 @@ impl Watcher {
         }
     }
 
-    /// 切换前把本机剪切板推给目标通道（不阻塞切换；还不知道对方地址时安静跳过）
+    /// 切换前把本机剪切板推给目标通道（不阻塞切换）
     fn push_clipboard(&self, ch: u8) {
         #[cfg(any(windows, target_os = "macos"))]
         {
@@ -189,19 +189,25 @@ impl Watcher {
                 return;
             }
             let Some(peers) = &self.peers else { return };
-            let Some(addr) = peers.addr_of(ch) else {
-                eprintln!("剪切板同步：还不知道通道 {ch} 的地址（等对方 easyflow 先发一次心跳）");
+            let ips = peers.clipboard_ips(ch);
+            if ips.is_empty() {
+                eprintln!(
+                    "剪切板同步：还不知道通道 {ch} 的地址（对面需开 easyflow；对方地址请填局域网 IP，主机名在 Windows 上经常解析失败）"
+                );
                 return;
-            };
+            }
             let group = self.cfg.peer_group.clone();
-            let ip = addr.ip();
             let from = self.cfg.self_channel.unwrap_or_else(|| peers.self_channel());
             if let Some(c) = &self.clip {
                 if from != 0 {
                     c.set_self(from);
                 }
             }
-            std::thread::spawn(move || clip::push_to(ip, &group, from));
+            std::thread::spawn(move || {
+                for ip in ips {
+                    clip::push_to(ip, &group, from);
+                }
+            });
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {

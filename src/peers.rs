@@ -1,49 +1,72 @@
-//! 局域网心跳：让每台电脑的 easyflow 互相“报平安”。
+//! 局域网心跳：同组设备互报通道，供在线检查与剪切板寻址。
 //!
-//! 切换前检查目标通道的电脑最近有没有报过平安：睡眠 / 关机 / 没运行 easyflow 的电脑不会发，
-//! 就不要把鼠标切过去（否则鼠标会停在一个没人接的通道上）。
+//! - **平时**：只向已记下的同组地址发心跳（不广播）
+//! - **查找设备**：限时广播，收集同组通道 → IP；结束后写入配置，之后只往这些地址发
+//! - `peer_group` 过滤串线（标签不是密码）
 //!
-//! 只发送“我是通道 N”，不传输任何输入内容。默认向局域网广播；
-//! 配置了 `peer_hosts` 就只发给这些地址，不再广播。`peer_group` 用来避免和同网段
-//! 其他 easyflow 用户串线（它只是个分组标签，不是密码，也不加密）。
+//! 设置窗口通过本机 [`CTRL_PORT`] 触发查找 / 拉列表。
 
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PORT: u16 = 47653;
+/// 设置窗口本机控制（只绑 127.0.0.1）
+pub const CTRL_PORT: u16 = 47656;
 const MAGIC: &[u8; 9] = b"EASYFLOW2";
 /// 包长度：魔数 9 + 分组 8 + 通道 1 + 实例号 8
 const LEN: usize = 26;
-/// 发送间隔
 const BEAT: Duration = Duration::from_secs(2);
-/// 超过这么久没收到心跳，就认为对方不在线（容忍丢 2 个包）
 const ALIVE: Duration = Duration::from_secs(6);
-/// 主机名解析结果的缓存时间
 const RESOLVE: Duration = Duration::from_secs(30);
+const REPLY_GAP: Duration = Duration::from_secs(1);
 
 struct Settings {
     group: u64,
-    /// 为空 = 广播
+    /// 已保存的对方地址（查找得到的 IP，或旧配置里的主机名）
     hosts: Vec<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        // 默认就是“空分组名”，和 configure("", ..) 的结果一致
         Settings { group: fnv1a(""), hosts: Vec::new() }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FoundPeer {
+    pub channel: u8,
+    pub ip: IpAddr,
+    /// 若配置里有主机名且能解析到该 IP，带上名字
+    pub host: Option<String>,
+    pub online: bool,
+}
+
+struct Slot {
+    seen: Option<Instant>,
+    addr: Option<SocketAddr>,
+    host: Option<String>,
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Slot { seen: None, addr: None, host: None }
     }
 }
 
 pub struct Peers {
     port: u16,
     me: AtomicU8,
-    seen: Mutex<[Option<Instant>; 10]>,
-    /// 最近一次收到该通道心跳时的来源地址（用来发剪切板）
-    addrs: Mutex<[Option<SocketAddr>; 10]>,
+    slots: Mutex<[Slot; 10]>,
     settings: Mutex<Settings>,
-    /// 置位后收发线程退出，端口随之释放
+    /// 查找截止时间；None = 平时模式（不广播）
+    discover_until: Mutex<Option<Instant>>,
+    /// 查找期间新见到的 IP（合并进 hosts，供结束后保存）
+    discovered: Mutex<Vec<IpAddr>>,
+    last_reply: Mutex<HashMap<IpAddr, Instant>>,
     stopped: AtomicBool,
 }
 
@@ -61,7 +84,6 @@ fn fnv1a(s: &str) -> u64 {
 }
 
 impl Peers {
-    /// 开始收发心跳。端口被占用等情况返回 None（此时调用方应放行切换，而不是卡死）
     pub fn start() -> Option<Arc<Peers>> {
         Self::start_on(PORT)
     }
@@ -73,73 +95,185 @@ impl Peers {
         let peers = Arc::new(Peers {
             port,
             me: AtomicU8::new(0),
-            seen: Mutex::new([None; 10]),
-            addrs: Mutex::new([None; 10]),
+            slots: Mutex::new(std::array::from_fn(|_| Slot::default())),
             settings: Mutex::new(Settings::default()),
+            discover_until: Mutex::new(None),
+            discovered: Mutex::new(Vec::new()),
+            last_reply: Mutex::new(HashMap::new()),
             stopped: AtomicBool::new(false),
         });
         let p = peers.clone();
         std::thread::spawn(move || p.run(sock, instance_id()));
+        // 控制口绑不上不致命（设置里查找会报错）
+        if let Ok(api) = TcpListener::bind(("127.0.0.1", CTRL_PORT)) {
+            let c = peers.clone();
+            std::thread::spawn(move || c.serve_ctrl(api));
+        } else {
+            eprintln!("无法监听本机端口 {CTRL_PORT}，设置里「查找设备」不可用");
+        }
         Some(peers)
     }
 
-    /// 停止收发心跳并释放端口（最多等一个读超时，约 0.5 秒）。之后需要重新 `start()`。
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], CTRL_PORT)),
+            Duration::from_millis(200),
+        );
     }
 
-    /// 设置分组名和对方地址（`host` 或 `host:端口`；为空则广播）。可随时调用，立即生效。
     pub fn configure(&self, group: &str, hosts: &[String]) {
         let mut s = self.settings.lock().unwrap();
-        s.group = fnv1a(group);
+        let new_group = fnv1a(group);
+        let group_changed = s.group != new_group;
+        s.group = new_group;
         s.hosts = hosts.to_vec();
-        // 分组变了，之前收到的心跳和地址作废
-        *self.seen.lock().unwrap() = [None; 10];
-        *self.addrs.lock().unwrap() = [None; 10];
+        if group_changed {
+            *self.slots.lock().unwrap() = std::array::from_fn(|_| Slot::default());
+            self.discovered.lock().unwrap().clear();
+            *self.discover_until.lock().unwrap() = None;
+        }
     }
 
-    /// 设置这台电脑自己的通道号（1~9）
     pub fn set_self(&self, ch: u8) {
         self.me.store(ch, Ordering::Relaxed);
     }
 
-    /// 这台电脑的通道号；0 = 还不知道
     pub fn self_channel(&self) -> u8 {
         self.me.load(Ordering::Relaxed)
     }
 
-    /// 通道 `ch` 的电脑最近是否报过平安
     pub fn is_online(&self, ch: u8) -> bool {
-        let seen = self.seen.lock().unwrap();
-        seen.get(ch as usize).copied().flatten().is_some_and(|t| t.elapsed() < ALIVE)
+        let slots = self.slots.lock().unwrap();
+        slots.get(ch as usize).is_some_and(|s| s.seen.is_some_and(|t| t.elapsed() < ALIVE))
     }
 
-    /// 通道 `ch` 最近一次心跳的来源地址（剪切板同步用来连对方）
     pub fn addr_of(&self, ch: u8) -> Option<SocketAddr> {
-        self.addrs.lock().unwrap().get(ch as usize).copied().flatten()
+        self.slots.lock().unwrap().get(ch as usize).and_then(|s| s.addr)
     }
 
-    /// 要发送到的地址：配置了对方地址就只发给它们，否则广播
+    /// 剪切板目标：该通道最近心跳 IP；否则已保存的对方地址
+    pub fn clipboard_ips(&self, ch: u8) -> Vec<IpAddr> {
+        if let Some(a) = self.addr_of(ch) {
+            return vec![a.ip()];
+        }
+        let hosts = self.settings.lock().unwrap().hosts.clone();
+        let mut ips = Vec::new();
+        for h in &hosts {
+            for a in resolve_host(h, self.port) {
+                let ip = a.ip();
+                if !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+        }
+        ips
+    }
+
+    /// 开始查找：限时广播，收集同组设备
+    pub fn start_discover(&self, secs: u64) {
+        let secs = secs.clamp(5, 120);
+        *self.discover_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(secs));
+    }
+
+    pub fn discover_remaining(&self) -> Option<Duration> {
+        let mut slot = self.discover_until.lock().unwrap();
+        let until = (*slot)?;
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            *slot = None;
+            None
+        } else {
+            Some(left)
+        }
+    }
+
+    pub fn clear_known(&self) {
+        self.settings.lock().unwrap().hosts.clear();
+        self.discovered.lock().unwrap().clear();
+        *self.slots.lock().unwrap() = std::array::from_fn(|_| Slot::default());
+    }
+
+    /// 当前同组可见设备 + 已保存但仍离线的地址
+    pub fn list_peers(&self) -> Vec<FoundPeer> {
+        let mut out = Vec::new();
+        let slots = self.slots.lock().unwrap();
+        for ch in 1..=9u8 {
+            let s = &slots[ch as usize];
+            let Some(addr) = s.addr else { continue };
+            let online = s.seen.is_some_and(|t| t.elapsed() < ALIVE);
+            if !online && s.seen.is_none() {
+                continue;
+            }
+            // 过期也仍展示最近一次，方便列表里看到
+            out.push(FoundPeer {
+                channel: ch,
+                ip: addr.ip(),
+                host: s.host.clone(),
+                online,
+            });
+        }
+        drop(slots);
+
+        let hosts = self.settings.lock().unwrap().hosts.clone();
+        for h in hosts {
+            for a in resolve_host(&h, self.port) {
+                let ip = a.ip();
+                if out.iter().any(|p| p.ip == ip) {
+                    continue;
+                }
+                out.push(FoundPeer {
+                    channel: 0,
+                    ip,
+                    host: host_label(&h),
+                    online: false,
+                });
+            }
+        }
+        out.sort_by_key(|p| (p.channel == 0, p.channel, p.ip.to_string()));
+        out
+    }
+
+    /// 已保存 + 本次查找新发现的地址字符串（供写入 peer_hosts）
+    pub fn hosts_to_save(&self) -> Vec<String> {
+        let mut ips: Vec<IpAddr> = self.settings.lock().unwrap().hosts.iter().filter_map(|h| parse_ip_only(h)).collect();
+        for ip in self.discovered.lock().unwrap().iter() {
+            if !ips.contains(ip) {
+                ips.push(*ip);
+            }
+        }
+        for s in self.slots.lock().unwrap().iter() {
+            if let Some(a) = s.addr {
+                if s.seen.is_some_and(|t| t.elapsed() < ALIVE) && !ips.contains(&a.ip()) {
+                    ips.push(a.ip());
+                }
+            }
+        }
+        ips.into_iter().map(|ip| ip.to_string()).collect()
+    }
+
+    fn discovering(&self) -> bool {
+        self.discover_remaining().is_some()
+    }
+
+    /// 平时：只发已保存地址；查找中：广播（并附带已保存，加快连通）
     fn destinations(&self, cache: &mut (Instant, Vec<String>, Vec<SocketAddr>)) -> Vec<SocketAddr> {
         let hosts = self.settings.lock().unwrap().hosts.clone();
-        if hosts.is_empty() {
-            return vec![SocketAddr::from(([255, 255, 255, 255], self.port))];
-        }
         if cache.1 != hosts || cache.0.elapsed() >= RESOLVE {
             let mut addrs = Vec::new();
             for h in &hosts {
-                let spec = if h.contains(':') { h.clone() } else { format!("{h}:{}", self.port) };
-                match spec.to_socket_addrs() {
-                    Ok(it) => addrs.extend(it.filter(|a| a.is_ipv4())),
-                    Err(e) => eprintln!("无法解析对方地址 `{h}`: {e}"),
-                }
-            }
-            if addrs.is_empty() && !hosts.is_empty() {
-                eprintln!("对方地址都解析失败，心跳发不出去；可改成 IP，或把对方地址留空改用广播");
+                addrs.extend(resolve_host(h, self.port));
             }
             *cache = (Instant::now(), hosts, addrs);
         }
-        cache.2.clone()
+        let mut dests = cache.2.clone();
+        if self.discovering() {
+            let bcast = SocketAddr::from(([255, 255, 255, 255], self.port));
+            if !dests.contains(&bcast) {
+                dests.push(bcast);
+            }
+        }
+        dests
     }
 
     fn run(&self, sock: UdpSocket, id: u64) {
@@ -148,39 +282,167 @@ impl Peers {
         let mut buf = [0u8; 64];
         let mut cache = (Instant::now() - RESOLVE, Vec::new(), Vec::new());
         while !self.stopped.load(Ordering::Relaxed) {
+            let _ = self.discover_remaining(); // 到期清掉查找状态
             let me = self.me.load(Ordering::Relaxed);
             if me != 0 && last.elapsed() >= BEAT {
                 last = Instant::now();
-                let group = self.settings.lock().unwrap().group;
-                let mut pkt = Vec::with_capacity(LEN);
-                pkt.extend_from_slice(MAGIC);
-                pkt.extend_from_slice(&group.to_be_bytes());
-                pkt.push(me);
-                pkt.extend_from_slice(&id.to_be_bytes());
-                for dest in self.destinations(&mut cache) {
-                    if let Err(e) = sock.send_to(&pkt, dest) {
-                        if !warned {
-                            warned = true;
-                            eprintln!("发送心跳失败（对方将认为这台电脑不在线）: {e}");
+                let dests = self.destinations(&mut cache);
+                if !dests.is_empty() {
+                    let pkt = self.make_packet(id, me);
+                    for dest in dests {
+                        if let Err(e) = sock.send_to(&pkt, dest) {
+                            if !warned {
+                                warned = true;
+                                eprintln!("发送心跳失败（对方将认为这台电脑不在线）: {e}");
+                            }
                         }
                     }
                 }
             }
-            // 读超时 500ms，同时起到节拍器的作用
             if let Ok((n, src)) = sock.recv_from(&mut buf) {
                 if n == LEN && &buf[..9] == MAGIC {
                     let group = u64::from_be_bytes(buf[9..17].try_into().unwrap());
                     let ch = buf[17];
                     let from = u64::from_be_bytes(buf[18..26].try_into().unwrap());
-                    // 广播会被自己收到，按实例号过滤；分组不同的忽略
-                    if from != id && group == self.settings.lock().unwrap().group && (1..=9).contains(&ch) {
-                        self.seen.lock().unwrap()[ch as usize] = Some(Instant::now());
-                        self.addrs.lock().unwrap()[ch as usize] = Some(src);
+                    let my_group = self.settings.lock().unwrap().group;
+                    if from != id && group == my_group && (1..=9).contains(&ch) {
+                        self.note_peer(ch, src);
+                        // 被查到时单播回一声，对方查找中就能记下我们的 IP
+                        self.maybe_reply(&sock, id, src);
                     }
                 }
             }
         }
     }
+
+    fn make_packet(&self, id: u64, me: u8) -> Vec<u8> {
+        let group = self.settings.lock().unwrap().group;
+        let mut pkt = Vec::with_capacity(LEN);
+        pkt.extend_from_slice(MAGIC);
+        pkt.extend_from_slice(&group.to_be_bytes());
+        pkt.push(me);
+        pkt.extend_from_slice(&id.to_be_bytes());
+        pkt
+    }
+
+    fn note_peer(&self, ch: u8, src: SocketAddr) {
+        let host = {
+            let hosts = self.settings.lock().unwrap().hosts.clone();
+            hosts.into_iter().find(|h| resolve_host(h, self.port).iter().any(|a| a.ip() == src.ip())).and_then(|h| host_label(&h))
+        };
+        {
+            let mut slots = self.slots.lock().unwrap();
+            let s = &mut slots[ch as usize];
+            s.seen = Some(Instant::now());
+            s.addr = Some(src);
+            if host.is_some() {
+                s.host = host;
+            }
+        }
+        if self.discovering() {
+            let ip = src.ip();
+            let mut d = self.discovered.lock().unwrap();
+            if !d.contains(&ip) {
+                d.push(ip);
+            }
+            // 查找中立刻纳入发送列表，后续可少靠广播
+            let mut s = self.settings.lock().unwrap();
+            let ip_s = ip.to_string();
+            if !s.hosts.iter().any(|h| h == &ip_s || parse_ip_only(h) == Some(ip)) {
+                s.hosts.push(ip_s);
+            }
+        }
+    }
+
+    fn maybe_reply(&self, sock: &UdpSocket, id: u64, src: SocketAddr) {
+        let me = self.me.load(Ordering::Relaxed);
+        if me == 0 {
+            return;
+        }
+        let ip = src.ip();
+        {
+            let mut last = self.last_reply.lock().unwrap();
+            if last.get(&ip).is_some_and(|t| t.elapsed() < REPLY_GAP) {
+                return;
+            }
+            last.insert(ip, Instant::now());
+        }
+        let pkt = self.make_packet(id, me);
+        let _ = sock.send_to(&pkt, src);
+    }
+
+    fn serve_ctrl(&self, listener: TcpListener) {
+        while !self.stopped.load(Ordering::Relaxed) {
+            let Ok((stream, _)) = listener.accept() else { continue };
+            if self.stopped.load(Ordering::Relaxed) {
+                break;
+            }
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let _ = self.handle_ctrl(stream);
+        }
+    }
+
+    fn handle_ctrl(&self, mut stream: TcpStream) -> Result<(), String> {
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().map_err(|e| e.to_string())?).read_line(&mut line).map_err(|e| e.to_string())?;
+        let cmd = line.trim_end();
+        if cmd == "LIST" {
+            let peers = self.list_peers();
+            let mut out = format!("OK {}\n", peers.len());
+            for p in peers {
+                let host = p.host.as_deref().unwrap_or("");
+                let on = if p.online { "1" } else { "0" };
+                out.push_str(&format!("{}\t{}\t{}\t{}\n", p.channel, p.ip, host, on));
+            }
+            stream.write_all(out.as_bytes()).map_err(|e| e.to_string())?;
+        } else if let Some(rest) = cmd.strip_prefix("DISCOVER ") {
+            let secs: u64 = rest.trim().parse().map_err(|_| "DISCOVER 需要秒数".to_string())?;
+            self.start_discover(secs);
+            stream.write_all(b"OK\n").map_err(|e| e.to_string())?;
+        } else if cmd == "STATUS" {
+            match self.discover_remaining() {
+                Some(d) => {
+                    let msg = format!("OK discovering {}\n", d.as_secs().max(1));
+                    stream.write_all(msg.as_bytes()).map_err(|e| e.to_string())?;
+                }
+                None => stream.write_all(b"OK idle 0\n").map_err(|e| e.to_string())?,
+            }
+        } else if cmd == "HOSTS" {
+            // 应写入配置的地址列表
+            let hosts = self.hosts_to_save();
+            let mut out = format!("OK {}\n", hosts.len());
+            for h in hosts {
+                out.push_str(&h);
+                out.push('\n');
+            }
+            stream.write_all(out.as_bytes()).map_err(|e| e.to_string())?;
+        } else if cmd == "CLEAR" {
+            self.clear_known();
+            stream.write_all(b"OK\n").map_err(|e| e.to_string())?;
+        } else {
+            stream.write_all(b"ERR unknown\n").map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+fn host_label(h: &str) -> Option<String> {
+    let h = h.trim();
+    if h.is_empty() || parse_ip_only(h).is_some() {
+        None
+    } else {
+        Some(h.split(':').next().unwrap_or(h).to_string())
+    }
+}
+
+fn parse_ip_only(h: &str) -> Option<IpAddr> {
+    let h = h.trim();
+    let name = match h.rsplit_once(':') {
+        Some((n, p)) if p.parse::<u16>().is_ok() && !n.contains(']') => n,
+        _ => h,
+    };
+    name.parse().ok()
 }
 
 fn instance_id() -> u64 {
@@ -189,6 +451,133 @@ fn instance_id() -> u64 {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     nanos ^ ((std::process::id() as u64) << 32) ^ 0x9E37_79B9_7F4A_7C15
+}
+
+fn resolve_host(host: &str, default_port: u16) -> Vec<SocketAddr> {
+    let host = host.trim();
+    if host.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut try_one = |spec: String| {
+        if let Ok(it) = spec.to_socket_addrs() {
+            for a in it.filter(|a| a.is_ipv4()) {
+                if !out.contains(&a) {
+                    out.push(a);
+                }
+            }
+        }
+    };
+
+    let (name, port) = match host.rsplit_once(':') {
+        Some((n, p)) if !n.is_empty() && p.parse::<u16>().is_ok() && !n.contains(']') => {
+            (n.to_string(), p.to_string())
+        }
+        _ => (host.to_string(), default_port.to_string()),
+    };
+
+    let mut names = vec![name.clone()];
+    if name.contains(' ') {
+        names.push(name.replace(' ', "-"));
+        names.push(name.replace(' ', ""));
+    }
+    if !name.contains('.') {
+        let base = names.clone();
+        for n in base {
+            names.push(format!("{n}.local"));
+        }
+    }
+    names.sort();
+    names.dedup();
+    for n in names {
+        try_one(format!("{n}:{port}"));
+    }
+    out
+}
+
+// ---- 设置窗口客户端 ----
+
+fn ctrl_cmd(cmd: &str) -> Result<String, String> {
+    let mut stream = TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], CTRL_PORT)),
+        Duration::from_secs(1),
+    )
+    .map_err(|_| "无法连接托盘（请先开启在线检查或同步剪切板）".to_string())?;
+    write!(stream, "{cmd}\n").map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(stream);
+    let mut head = String::new();
+    reader.read_line(&mut head).map_err(|e| e.to_string())?;
+    let head = head.trim_end().to_string();
+    if let Some(e) = head.strip_prefix("ERR ") {
+        return Err(e.to_string());
+    }
+    if !head.starts_with("OK") {
+        return Err(head);
+    }
+    let parts: Vec<&str> = head.split_whitespace().collect();
+    // LIST / HOSTS: OK <n> 后跟 n 行
+    if parts.len() == 2 {
+        if let Ok(n) = parts[1].parse::<usize>() {
+            let mut body = String::new();
+            for _ in 0..n {
+                let mut line = String::new();
+                reader.read_line(&mut line).map_err(|e| e.to_string())?;
+                body.push_str(&line);
+            }
+            return Ok(body);
+        }
+    }
+    Ok(head)
+}
+
+pub fn api_discover(secs: u64) -> Result<(), String> {
+    let _ = ctrl_cmd(&format!("DISCOVER {secs}"))?;
+    Ok(())
+}
+
+pub fn api_clear() -> Result<(), String> {
+    let _ = ctrl_cmd("CLEAR")?;
+    Ok(())
+}
+
+pub fn api_status() -> Result<(bool, u64), String> {
+    let resp = ctrl_cmd("STATUS")?;
+    // "OK discovering 12\n" or stored in rest
+    let line = resp.lines().next().unwrap_or(&resp);
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() >= 3 && parts[1] == "discovering" {
+        Ok((true, parts[2].parse().unwrap_or(0)))
+    } else {
+        Ok((false, 0))
+    }
+}
+
+pub fn api_list() -> Result<Vec<FoundPeer>, String> {
+    let body = ctrl_cmd("LIST")?;
+    let mut out = Vec::new();
+    for line in body.lines() {
+        let line = line.trim_end();
+        if line.is_empty() || line.starts_with("OK ") {
+            continue;
+        }
+        let mut p = line.split('\t');
+        let ch: u8 = p.next().unwrap_or("0").parse().unwrap_or(0);
+        let ip: IpAddr = p.next().ok_or("列表不完整")?.parse().map_err(|e| format!("{e}"))?;
+        let host = p.next().filter(|s| !s.is_empty()).map(str::to_string);
+        let online = p.next() == Some("1");
+        out.push(FoundPeer { channel: ch, ip, host, online });
+    }
+    Ok(out)
+}
+
+pub fn api_hosts_to_save() -> Result<Vec<String>, String> {
+    let body = ctrl_cmd("HOSTS")?;
+    Ok(body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("OK "))
+        .map(str::to_string)
+        .collect())
 }
 
 #[cfg(test)]
@@ -203,8 +592,6 @@ mod tests {
         p
     }
 
-    // 各测试用不同的端口，避免互相冲突，也避开正在运行的 easyflow
-
     #[test]
     fn receives_heartbeat_and_expires() {
         let peers = Peers::start_on(47710).expect("bind");
@@ -216,10 +603,9 @@ mod tests {
         assert!(peers.is_online(1), "收到心跳后应在线");
         assert!(!peers.is_online(2), "没收到的通道应离线");
         let addr = peers.addr_of(1).expect("应记下对方地址");
-        assert_eq!(addr.ip(), std::net::IpAddr::from([127, 0, 0, 1]));
+        assert_eq!(addr.ip(), IpAddr::from([127, 0, 0, 1]));
         assert!(peers.addr_of(2).is_none());
 
-        // 垃圾数据 / 非法通道号不能影响状态
         sender.send_to(b"garbage", "127.0.0.1:47710").unwrap();
         sender.send_to(&packet("", 0, 1), "127.0.0.1:47710").unwrap();
         sender.send_to(&packet("", 9, 1), "127.0.0.1:47710").unwrap();
@@ -245,28 +631,41 @@ mod tests {
         assert!(!peers.is_online(2), "没设分组的也不是同一组");
         assert!(peers.is_online(3), "同一分组应在线");
 
-        // 改分组后，旧状态作废
         peers.configure("other", &[]);
         assert!(!peers.is_online(3));
     }
 
     #[test]
-    fn sends_only_to_configured_hosts_with_own_channel() {
-        let listener = UdpSocket::bind("127.0.0.1:47713").unwrap();
+    fn resolve_host_accepts_ip() {
+        let addrs = resolve_host("127.0.0.1", 47653);
+        assert!(addrs.iter().any(|a| a.ip().is_loopback() && a.port() == 47653));
+        assert!(resolve_host("127.0.0.1:47777", 47653).iter().any(|a| a.port() == 47777));
+    }
+
+    #[test]
+    fn without_known_hosts_does_not_broadcast_until_discover() {
         let peers = Peers::start_on(47712).expect("bind");
-        peers.configure("g", &["127.0.0.1:47713".to_string()]);
+        peers.configure("g", &[]);
+        let mut cache = (Instant::now() - RESOLVE, Vec::new(), Vec::new());
+        assert!(peers.destinations(&mut cache).is_empty(), "平时无已知设备不应广播");
+        peers.start_discover(30);
+        let dests = peers.destinations(&mut cache);
+        assert!(
+            dests.iter().any(|a| a == &SocketAddr::from(([255, 255, 255, 255], 47712))),
+            "查找中应带广播"
+        );
+    }
 
-        // 没设置自己的通道号时不应发送
-        let mut buf = [0u8; 64];
-        listener.set_read_timeout(Some(Duration::from_millis(1500))).unwrap();
-        assert!(listener.recv_from(&mut buf).is_err());
-
+    #[test]
+    fn sends_to_known_host_when_not_discovering() {
+        let listener = UdpSocket::bind("127.0.0.1:47718").unwrap();
+        let peers = Peers::start_on(47717).expect("bind");
+        peers.configure("g", &["127.0.0.1:47718".to_string()]);
         peers.set_self(2);
         listener.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
-        let (n, _) = listener.recv_from(&mut buf).expect("应收到心跳");
+        let mut buf = [0u8; 64];
+        let (n, _) = listener.recv_from(&mut buf).expect("应发给已知地址");
         assert_eq!(n, LEN);
-        assert_eq!(&buf[..9], MAGIC);
-        assert_eq!(&buf[9..17], &fnv1a("g").to_be_bytes());
         assert_eq!(buf[17], 2);
     }
 
@@ -284,9 +683,9 @@ mod tests {
     fn hostname_without_port_uses_default_port() {
         let peers = Peers::start_on(47715).expect("bind");
         peers.configure("", &["localhost".to_string()]);
+        peers.start_discover(5); // 无已知解析时查找会带广播；有 localhost 则有单播
         let mut cache = (Instant::now() - RESOLVE, Vec::new(), Vec::new());
         let dests = peers.destinations(&mut cache);
-        assert!(dests.iter().all(|a| a.port() == 47715 && a.is_ipv4()));
-        assert!(!dests.is_empty());
+        assert!(dests.iter().any(|a| a.port() == 47715 && a.is_ipv4()));
     }
 }

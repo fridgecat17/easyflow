@@ -45,7 +45,7 @@ pub struct Config {
     pub force_hold: Duration,
     /// 心跳分组名：只和同名分组的 easyflow 互相识别，避免和同网段其他人串线
     pub peer_group: String,
-    /// 对方电脑的地址（IP 或主机名，可带 :端口）。非空时心跳只发给它们，不再广播
+    /// 已找到的同组设备地址（设置里「查找设备」写入）。平时心跳只发给它们
     pub peer_hosts: Vec<String>,
     /// 贴边时同步剪切板（文字 / 图片）。默认关；两边都要开
     pub clipboard_sync: bool,

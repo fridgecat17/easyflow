@@ -6,7 +6,7 @@
 
 use crate::clip;
 use crate::config::{self, Edge};
-use crate::{hidpp, platform};
+use crate::{hidpp, peers, platform};
 use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions};
 use hidapi::HidApi;
 use std::cell::RefCell;
@@ -361,8 +361,6 @@ struct Form {
     force_switch: bool,
     clipboard_sync: bool,
     group: String,
-    /// 对方地址，一项一个输入框；空列表 = 广播
-    hosts: Vec<String>,
 }
 
 struct App {
@@ -381,6 +379,14 @@ struct App {
     autostart_now: bool,
     /// （是不是错误, 文字）
     status: Option<(bool, String)>,
+    /// 查找设备时长（秒）
+    discover_secs: u32,
+    discovering: bool,
+    discover_left: u64,
+    peer_list: Vec<peers::FoundPeer>,
+    last_peer_poll: Instant,
+    /// 上次是否在查找中；用于查找结束时自动写入找到的地址
+    was_discovering: bool,
 }
 
 fn load_form() -> (Form, Option<String>) {
@@ -395,7 +401,6 @@ fn load_form() -> (Form, Option<String>) {
                 force_switch: c.force_switch,
                 clipboard_sync: c.clipboard_sync,
                 group: c.peer_group,
-                hosts: c.peer_hosts,
             },
             None,
         ),
@@ -408,7 +413,6 @@ fn load_form() -> (Form, Option<String>) {
                 force_switch: true,
                 clipboard_sync: false,
                 group: String::new(),
-                hosts: Vec::new(),
             },
             Some(e),
         ),
@@ -446,7 +450,7 @@ impl App {
     fn new(mode: Mode) -> App {
         let (form, err) = load_form();
         let autostart_now = form.autostart;
-        App {
+        let mut app = App {
             mode,
             screen: if mode == Mode::Setup { Screen::Scan } else { Screen::Settings },
             scan: None,
@@ -458,7 +462,40 @@ impl App {
             form,
             autostart_now,
             status: err.map(|e| (true, e)),
+            discover_secs: 30,
+            discovering: false,
+            discover_left: 0,
+            peer_list: Vec::new(),
+            last_peer_poll: Instant::now() - Duration::from_secs(60),
+            was_discovering: false,
+        };
+        app.poll_peers(true);
+        app
+    }
+
+    /// 刷新同组设备列表；查找结束后把地址写入配置
+    fn poll_peers(&mut self, force: bool) {
+        if !force && self.last_peer_poll.elapsed() < Duration::from_millis(500) {
+            return;
         }
+        self.last_peer_poll = Instant::now();
+        if let Ok((on, left)) = peers::api_status() {
+            self.discovering = on;
+            self.discover_left = left;
+        }
+        if let Ok(list) = peers::api_list() {
+            self.peer_list = list;
+        }
+        if self.was_discovering && !self.discovering {
+            let _ = self.persist_found_hosts();
+        }
+        self.was_discovering = self.discovering;
+    }
+
+    fn persist_found_hosts(&mut self) -> Result<(), String> {
+        let hosts = peers::api_hosts_to_save().unwrap_or_default();
+        config::set_peer_options(&self.form.group, &hosts)?;
+        Ok(())
     }
 
     fn start_scan(&mut self, ctx: &egui::Context) {
@@ -523,22 +560,14 @@ impl App {
     }
 
     fn save_settings(&mut self) -> Result<(), String> {
-        let hosts: Vec<String> = self
-            .form
-            .hosts
-            .iter()
-            .map(|h| h.trim().to_string())
-            .filter(|h| !h.is_empty())
-            .collect();
-        for h in &hosts {
-            if h.contains(['"', '#', '[', ']', '=', '\n', '\r']) {
-                return Err(format!("地址 `{h}` 含有不允许的字符"));
-            }
-        }
         let f = &self.form;
         config::set_flag("peer_check", f.peer_check)?;
         config::set_flag("force_switch", f.force_switch)?;
         config::set_flag("clipboard_sync", f.clipboard_sync)?;
+        // 对方地址由「查找设备」写入；这里只同步分组名，并保留已找到的列表
+        let hosts = peers::api_hosts_to_save().unwrap_or_else(|_| {
+            config::load(None).map(|c| c.peer_hosts).unwrap_or_default()
+        });
         config::set_peer_options(&f.group, &hosts)?;
         #[cfg(target_os = "macos")]
         config::set_flag("reverse_mouse_scroll", f.reverse)?;
@@ -546,8 +575,6 @@ impl App {
             platform::autostart(f.autostart)?;
             self.autostart_now = f.autostart;
         }
-        // 去掉空白行，界面和文件保持一致
-        self.form.hosts = hosts;
         Ok(())
     }
 
@@ -732,33 +759,69 @@ impl App {
                 ui.label("分组名");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.form.group)
-                        .hint_text("可选")
+                        .hint_text("同组才互通")
                         .desired_width(f32::INFINITY),
                 );
-                ui.label("对方地址（空 = 广播）");
-                let mut remove = None;
-                for (i, host) in self.form.hosts.iter_mut().enumerate() {
-                    // 先占「删除」，输入框吃剩余宽度，避免把按钮挤出窗口
-                    ui.horizontal(|ui| {
-                        let del = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let clicked = ui.button("删除").clicked();
-                            ui.add(
-                                egui::TextEdit::singleline(host)
-                                    .hint_text("IP 或主机名")
-                                    .desired_width(ui.available_width()),
-                            );
-                            clicked
-                        });
-                        if del.inner {
-                            remove = Some(i);
+                ui.add_space(4.0);
+                ui.label(RichText::new("同组设备（查找时广播，平时只往已找到的地址发）").weak());
+                ui.horizontal(|ui| {
+                    ui.label("查找");
+                    ui.add(
+                        egui::DragValue::new(&mut self.discover_secs)
+                            .range(5..=120)
+                            .suffix(" 秒")
+                            .speed(1),
+                    );
+                    let can = !self.discovering;
+                    if ui.add_enabled(can, egui::Button::new("查找设备")).clicked() {
+                        // 先保存分组，对面要用同一个才能被收到
+                        let _ = config::set_peer_options(
+                            &self.form.group,
+                            &peers::api_hosts_to_save().unwrap_or_default(),
+                        );
+                        match peers::api_discover(self.discover_secs as u64) {
+                            Ok(()) => {
+                                self.was_discovering = true;
+                                self.discovering = true;
+                                self.discover_left = self.discover_secs as u64;
+                                self.status = Some((false, format!("正在查找，约 {} 秒…", self.discover_secs)));
+                            }
+                            Err(e) => self.status = Some((true, e)),
                         }
-                    });
+                    }
+                    if ui.button("清除").clicked() {
+                        match peers::api_clear() {
+                            Ok(()) => {
+                                let _ = config::set_peer_options(&self.form.group, &[]);
+                                self.peer_list.clear();
+                                self.status = Some((false, "已清除已保存的设备。".into()));
+                            }
+                            Err(e) => self.status = Some((true, e)),
+                        }
+                    }
+                });
+                if self.discovering {
+                    ui.label(RichText::new(format!("查找中… 还剩约 {} 秒", self.discover_left.max(1))).color(GREEN));
+                    ui.ctx().request_repaint_after(Duration::from_millis(400));
                 }
-                if let Some(i) = remove {
-                    self.form.hosts.remove(i);
-                }
-                if ui.button("添加地址").clicked() {
-                    self.form.hosts.push(String::new());
+                if self.peer_list.is_empty() {
+                    ui.label(RichText::new("还没有设备。两边填相同分组名后点「查找设备」。").weak());
+                } else {
+                    for p in &self.peer_list {
+                        let ch = if p.channel == 0 {
+                            "—".into()
+                        } else {
+                            format!("通道 {}", p.channel)
+                        };
+                        let name = p.host.as_deref().unwrap_or("");
+                        let line = if name.is_empty() {
+                            format!("{ch}  ·  {}", p.ip)
+                        } else {
+                            format!("{ch}  ·  {}  ·  {}", p.ip, name)
+                        };
+                        let color = if p.online { GREEN } else { Color32::from_rgb(140, 140, 140) };
+                        ui.label(RichText::new(line).color(color));
+                    }
                 }
             });
         });
@@ -799,7 +862,10 @@ impl eframe::App for App {
                     Screen::NotFound(msg) => self.ui_not_found(ui, &msg),
                     Screen::Assign => self.ui_assign(ui),
                     Screen::Done => self.ui_done(ui),
-                    Screen::Settings => self.ui_settings(ui),
+                    Screen::Settings => {
+                        self.poll_peers(false);
+                        self.ui_settings(ui);
+                    }
                 }
             });
         });
