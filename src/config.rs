@@ -47,7 +47,7 @@ pub struct Config {
     pub peer_group: String,
     /// 对方电脑的地址（IP 或主机名，可带 :端口）。非空时心跳只发给它们，不再广播
     pub peer_hosts: Vec<String>,
-    /// 贴边切换时，把本机剪切板（文字 / 图片）发给目标电脑。默认关闭；两边都要开，且需在同一局域网
+    /// 贴边时同步剪切板（文字 / 图片）。默认关；两边都要开
     pub clipboard_sync: bool,
 }
 
@@ -306,21 +306,6 @@ pub fn set_flag(key: &str, on: bool) -> Result<(), String> {
     set_value(key, Some(if on { "true" } else { "false" }))
 }
 
-/// 把用户输入的“对方地址”拆成列表：逗号、分号、空格、换行（含全角）都可以分隔
-pub fn parse_hosts(input: &str) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    for h in input.split(|c: char| c.is_whitespace() || ",;，；、".contains(c)) {
-        if h.is_empty() {
-            continue;
-        }
-        if h.contains(['"', '#', '[', ']', '=']) {
-            return Err(format!("地址 `{h}` 含有不允许的字符"));
-        }
-        out.push(h.to_string());
-    }
-    Ok(out)
-}
-
 /// 保存分组名和对方地址；留空 = 删除这一项，恢复默认（空分组 / 广播）
 #[cfg(any(windows, target_os = "macos"))]
 pub fn set_peer_options(group: &str, hosts: &[String]) -> Result<(), String> {
@@ -328,7 +313,7 @@ pub fn set_peer_options(group: &str, hosts: &[String]) -> Result<(), String> {
     if group.contains(['"', '\n', '\r']) {
         return Err("分组名不能包含双引号或换行".into());
     }
-    if let Some(h) = hosts.iter().find(|h| h.contains(['"', '\n', '\r'])) {
+    if let Some(h) = hosts.iter().find(|h| h.contains(['"', '#', '[', ']', '=', '\n', '\r'])) {
         return Err(format!("地址 `{h}` 含有不允许的字符"));
     }
     set_value("peer_group", (!group.is_empty()).then(|| format!("\"{group}\"")).as_deref())?;
@@ -393,13 +378,11 @@ mod tests {
 
     #[test]
     fn peer_options_round_trip_through_the_file_format() {
-        let hosts = parse_hosts("192.168.1.5, win-pc.local:47653；10.0.0.2\n").unwrap();
-        assert_eq!(hosts, vec!["192.168.1.5", "win-pc.local:47653", "10.0.0.2"]);
-        assert!(parse_hosts("   ").unwrap().is_empty());
-        assert!(parse_hosts("a\"b").is_err());
-        assert!(parse_hosts("a#b").is_err());
-
-        // 写成文件内容再解析回来，应当一致（包含中文分组名）
+        let hosts = vec![
+            "192.168.1.5".to_string(),
+            "win-pc.local:47653".to_string(),
+            "MacBook Pro".to_string(),
+        ];
         let list = hosts.iter().map(|h| format!("\"{h}\"")).collect::<Vec<_>>().join(", ");
         let text = edit_line("[edges]\nright = 2\n", "peer_group", Some("\"我的 办公桌\""));
         let text = edit_line(&text, "peer_hosts", Some(&format!("[{list}]")));

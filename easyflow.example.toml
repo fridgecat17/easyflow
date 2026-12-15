@@ -13,9 +13,9 @@
 # peer_check = true             # 在线检查（UDP 47653）
 # force_switch = true           # 对面没响应时仍可强制切（默认 true）
 # force_hold_ms = 0             # 强制切额外贴边毫秒
-# clipboard_sync = true         # 切换时同步剪切板到对面（TCP 47654）；本机历史不依赖此项
-# peer_group = "my-desk"        # 分组标签，防和同事串线（不是密码）
-# peer_hosts = ["192.168.1.23"] # 只发给这些地址；不写 = 广播
+# clipboard_sync = true         # 同步剪切板（贴边时发文字/图片，TCP 47654）
+# peer_group = "my-desk"        # 分组标签，防串线（不是密码）
+# peer_hosts = ["192.168.1.23", "MacBook Pro"]  # 只发给这些；不写 = 广播
 
 # ---- 示例：Win 左（通道 1），Mac 右（通道 2）----
 [edges]

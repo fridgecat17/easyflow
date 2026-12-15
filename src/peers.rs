@@ -129,9 +129,13 @@ impl Peers {
             let mut addrs = Vec::new();
             for h in &hosts {
                 let spec = if h.contains(':') { h.clone() } else { format!("{h}:{}", self.port) };
-                if let Ok(it) = spec.to_socket_addrs() {
-                    addrs.extend(it.filter(|a| a.is_ipv4()));
+                match spec.to_socket_addrs() {
+                    Ok(it) => addrs.extend(it.filter(|a| a.is_ipv4())),
+                    Err(e) => eprintln!("无法解析对方地址 `{h}`: {e}"),
                 }
+            }
+            if addrs.is_empty() && !hosts.is_empty() {
+                eprintln!("对方地址都解析失败，心跳发不出去；可改成 IP，或把对方地址留空改用广播");
             }
             *cache = (Instant::now(), hosts, addrs);
         }

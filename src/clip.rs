@@ -18,6 +18,8 @@ pub const PORT: u16 = 47654;
 pub const API_PORT: u16 = 47655;
 
 const MAGIC: &[u8; 9] = b"EASYCLIP2";
+/// 旧版协议（无通道号）；接收时仍识别，避免一边升级后同步全断
+const MAGIC_V1: &[u8; 9] = b"EASYCLIP1";
 const KIND_TEXT: u8 = 1;
 const KIND_IMAGE: u8 = 2;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -169,6 +171,20 @@ impl ClipHub {
                     stream.write_all(msg.as_bytes()).map_err(|e| e.to_string())?;
                 }
             }
+        } else if let Some(id) = cmd.strip_prefix("THUMB ") {
+            // 历史窗口要缩略图：先一行头，再跟 RGBA 原始像素
+            let id: u64 = id.trim().parse().map_err(|_| "THUMB 需要数字 id".to_string())?;
+            match self.thumb_id(id) {
+                Ok((w, h, rgba)) => {
+                    let head = format!("OK {w} {h} {}\n", rgba.len());
+                    stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+                    stream.write_all(&rgba).map_err(|e| e.to_string())?;
+                }
+                Err(e) => {
+                    let msg = format!("ERR {e}\n");
+                    stream.write_all(msg.as_bytes()).map_err(|e| e.to_string())?;
+                }
+            }
         } else {
             stream.write_all(b"ERR unknown\n").map_err(|e| e.to_string())?;
         }
@@ -206,6 +222,16 @@ impl ClipHub {
         self.ignore_fp.store(fingerprint(&payload), Ordering::Relaxed);
         self.last_fp.store(fingerprint(&payload), Ordering::Relaxed);
         Ok(())
+    }
+
+    /// 生成最长边约 120px 的 RGBA 缩略图，供历史窗口显示
+    fn thumb_id(&self, id: u64) -> Result<(u32, u32, Vec<u8>), String> {
+        let h = self.history.lock().unwrap();
+        let e = h.entries.iter().find(|e| e.id == id).ok_or("找不到这条记录")?;
+        match &e.payload {
+            Payload::Image { width, height, rgba } => Ok(downscale_rgba(*width, *height, rgba, 120)),
+            Payload::Text(_) => Err("不是图片".into()),
+        }
     }
 
     fn apply_remote(&self, from_ch: u8, payload: &Payload) -> Result<(), String> {
@@ -324,6 +350,55 @@ pub fn api_paste(id: u64) -> Result<(), String> {
     }
 }
 
+/// 拉取图片缩略图：(宽, 高, RGBA)
+pub fn api_thumb(id: u64) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], API_PORT)), Duration::from_secs(2))
+        .map_err(|_| "无法连接剪切板历史".to_string())?;
+    write!(stream, "THUMB {id}\n").map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(stream);
+    let mut head = String::new();
+    reader.read_line(&mut head).map_err(|e| e.to_string())?;
+    let head = head.trim_end();
+    if let Some(rest) = head.strip_prefix("OK ") {
+        let mut parts = rest.split_whitespace();
+        let w: u32 = parts.next().ok_or("缩略图头不完整")?.parse().map_err(|e| format!("{e}"))?;
+        let h: u32 = parts.next().ok_or("缩略图头不完整")?.parse().map_err(|e| format!("{e}"))?;
+        let n: usize = parts.next().ok_or("缩略图头不完整")?.parse().map_err(|e| format!("{e}"))?;
+        if n > MAX_BYTES || n != (w as usize).saturating_mul(h as usize).saturating_mul(4) {
+            return Err("缩略图尺寸异常".into());
+        }
+        let mut rgba = vec![0u8; n];
+        reader.read_exact(&mut rgba).map_err(|e| e.to_string())?;
+        Ok((w, h, rgba))
+    } else {
+        Err(head.strip_prefix("ERR ").unwrap_or(head).to_string())
+    }
+}
+
+/// 最近邻缩小 RGBA，最长边不超过 `max_side`
+fn downscale_rgba(width: u32, height: u32, rgba: &[u8], max_side: u32) -> (u32, u32, Vec<u8>) {
+    let long = width.max(height).max(1);
+    let scale = (max_side as f32 / long as f32).min(1.0);
+    let tw = ((width as f32 * scale).round() as u32).max(1);
+    let th = ((height as f32 * scale).round() as u32).max(1);
+    if tw == width && th == height {
+        return (width, height, rgba.to_vec());
+    }
+    let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
+    for y in 0..th {
+        for x in 0..tw {
+            let sx = (x as u64 * width as u64 / tw as u64) as u32;
+            let sy = (y as u64 * height as u64 / th as u64) as u32;
+            let si = ((sy * width + sx) * 4) as usize;
+            let di = ((y * tw + x) * 4) as usize;
+            if si + 4 <= rgba.len() {
+                out[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+            }
+        }
+    }
+    (tw, th, out)
+}
+
 // ---- 编解码 / 读写 ----
 
 fn preview_text(t: &str) -> String {
@@ -440,43 +515,55 @@ fn encode(group: u64, from_ch: u8, payload: &Payload) -> Result<Vec<u8>, String>
     Ok(out)
 }
 
-fn decode(buf: &[u8], expect_group: u64) -> Result<(u8, Payload), String> {
-    // magic9 + group8 + from_ch1 + kind1 + ...
-    if buf.len() < 9 + 8 + 1 + 1 + 4 {
-        return Err("包太短".into());
+fn decode_body(buf: &[u8], kind_at: usize, from_ch: u8) -> Result<(u8, Payload), String> {
+    let kind = *buf.get(kind_at).ok_or("包太短")?;
+    match kind {
+        KIND_TEXT => {
+            if buf.len() < kind_at + 1 + 4 {
+                return Err("包太短".into());
+            }
+            let len = u32::from_be_bytes(buf[kind_at + 1..kind_at + 5].try_into().unwrap()) as usize;
+            let start = kind_at + 5;
+            if len > MAX_BYTES || start + len != buf.len() {
+                return Err("文字长度异常".into());
+            }
+            let s = std::str::from_utf8(&buf[start..start + len]).map_err(|e| e.to_string())?;
+            Ok((from_ch, Payload::Text(s.to_string())))
+        }
+        KIND_IMAGE => {
+            if buf.len() < kind_at + 1 + 12 {
+                return Err("图片头太短".into());
+            }
+            let width = u32::from_be_bytes(buf[kind_at + 1..kind_at + 5].try_into().unwrap());
+            let height = u32::from_be_bytes(buf[kind_at + 5..kind_at + 9].try_into().unwrap());
+            let len = u32::from_be_bytes(buf[kind_at + 9..kind_at + 13].try_into().unwrap()) as usize;
+            let start = kind_at + 13;
+            let expect = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+            if len != expect || len > MAX_BYTES || start + len != buf.len() {
+                return Err("图片尺寸与数据不符".into());
+            }
+            Ok((from_ch, Payload::Image { width, height, rgba: buf[start..start + len].to_vec() }))
+        }
+        _ => Err(format!("未知类型 {kind}")),
     }
-    if &buf[..9] != MAGIC {
-        return Err("不是 easyflow 剪切板包（两边请升级到同一版本）".into());
+}
+
+fn decode(buf: &[u8], expect_group: u64) -> Result<(u8, Payload), String> {
+    if buf.len() < 9 + 8 + 1 + 4 {
+        return Err("包太短".into());
     }
     let group = u64::from_be_bytes(buf[9..17].try_into().unwrap());
     if group != expect_group {
         return Err("分组不匹配，已忽略".into());
     }
-    let from_ch = buf[17];
-    let kind = buf[18];
-    match kind {
-        KIND_TEXT => {
-            let len = u32::from_be_bytes(buf[19..23].try_into().unwrap()) as usize;
-            if len > MAX_BYTES || 23 + len != buf.len() {
-                return Err("文字长度异常".into());
-            }
-            let s = std::str::from_utf8(&buf[23..23 + len]).map_err(|e| e.to_string())?;
-            Ok((from_ch, Payload::Text(s.to_string())))
-        }
-        KIND_IMAGE => {
-            if buf.len() < 19 + 4 + 4 + 4 {
-                return Err("图片头太短".into());
-            }
-            let width = u32::from_be_bytes(buf[19..23].try_into().unwrap());
-            let height = u32::from_be_bytes(buf[23..27].try_into().unwrap());
-            let len = u32::from_be_bytes(buf[27..31].try_into().unwrap()) as usize;
-            let expect = (width as usize).saturating_mul(height as usize).saturating_mul(4);
-            if len != expect || len > MAX_BYTES || 31 + len != buf.len() {
-                return Err("图片尺寸与数据不符".into());
-            }
-            Ok((from_ch, Payload::Image { width, height, rgba: buf[31..31 + len].to_vec() }))
-        }
-        _ => Err(format!("未知类型 {kind}")),
+    if &buf[..9] == MAGIC {
+        // v2: magic + group + from_ch + kind + ...
+        decode_body(buf, 18, buf[17])
+    } else if &buf[..9] == MAGIC_V1 {
+        // v1: magic + group + kind + ...（无通道号）
+        decode_body(buf, 17, 0)
+    } else {
+        Err("不是 easyflow 剪切板包（两边请升级到同一版本）".into())
     }
 }
 
@@ -510,6 +597,20 @@ mod tests {
             _ => panic!("expected text"),
         }
         assert!(decode(&text, peers::group_hash("other")).is_err());
+
+        // 旧版 EASYCLIP1 仍能收（无通道号 → 0）
+        let mut v1 = MAGIC_V1.to_vec();
+        v1.extend_from_slice(&g.to_be_bytes());
+        v1.push(KIND_TEXT);
+        let body = "old".as_bytes();
+        v1.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        v1.extend_from_slice(body);
+        let (ch, p) = decode(&v1, g).unwrap();
+        assert_eq!(ch, 0);
+        match p {
+            Payload::Text(s) => assert_eq!(s, "old"),
+            _ => panic!("expected text"),
+        }
 
         let rgba = vec![1u8, 2, 3, 255, 4, 5, 6, 255];
         let img = encode(g, 1, &Payload::Image { width: 2, height: 1, rgba }).unwrap();
@@ -565,5 +666,13 @@ mod tests {
     fn rejects_truncated_or_oversized() {
         let g = 0u64;
         assert!(decode(b"short", g).is_err());
+    }
+
+    #[test]
+    fn downscale_keeps_aspect() {
+        let rgba = vec![255u8; 40 * 20 * 4];
+        let (w, h, out) = downscale_rgba(40, 20, &rgba, 10);
+        assert_eq!((w, h), (10, 5));
+        assert_eq!(out.len(), 10 * 5 * 4);
     }
 }

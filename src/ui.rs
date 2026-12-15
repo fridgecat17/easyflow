@@ -7,9 +7,10 @@
 use crate::clip;
 use crate::config::{self, Edge};
 use crate::{hidpp, platform};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions};
 use hidapi::HidApi;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::process::{Child, Command};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -192,6 +193,8 @@ fn run_history() -> Result<(), String> {
 
 struct HistoryApp {
     items: Vec<clip::HistItem>,
+    /// 图片缩略图纹理，按历史 id 缓存
+    thumbs: HashMap<u64, TextureHandle>,
     error: Option<String>,
     status: Option<(bool, String)>,
     last_fetch: Instant,
@@ -201,6 +204,7 @@ impl HistoryApp {
     fn new() -> Self {
         let mut s = Self {
             items: Vec::new(),
+            thumbs: HashMap::new(),
             error: None,
             status: None,
             last_fetch: Instant::now() - Duration::from_secs(60),
@@ -214,13 +218,29 @@ impl HistoryApp {
             Ok(items) => {
                 self.items = items;
                 self.error = None;
+                let keep: std::collections::HashSet<u64> = self.items.iter().map(|i| i.id).collect();
+                self.thumbs.retain(|id, _| keep.contains(id));
             }
             Err(e) => {
                 self.items.clear();
+                self.thumbs.clear();
                 self.error = Some(e);
             }
         }
         self.last_fetch = Instant::now();
+    }
+
+    fn ensure_thumbs(&mut self, ctx: &egui::Context) {
+        for it in &self.items {
+            if it.kind != "图片" || self.thumbs.contains_key(&it.id) {
+                continue;
+            }
+            if let Ok((w, h, rgba)) = clip::api_thumb(it.id) {
+                let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                let tex = ctx.load_texture(format!("hist-{}", it.id), img, TextureOptions::LINEAR);
+                self.thumbs.insert(it.id, tex);
+            }
+        }
     }
 }
 
@@ -230,6 +250,7 @@ impl eframe::App for HistoryApp {
         if self.last_fetch.elapsed() >= Duration::from_secs(1) {
             self.refresh();
         }
+        self.ensure_thumbs(ui.ctx());
         ui.ctx().request_repaint_after(Duration::from_millis(500));
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -244,7 +265,7 @@ impl eframe::App for HistoryApp {
                     }
                 });
             });
-            ui.label(RichText::new("本机始终记录；开启同步后也会记下对面发来的。最多约 40 条，退出清空。").weak());
+            ui.label(RichText::new("记本机复制；开同步也会记对面发来的。约 40 条，退出清空。").weak());
             if let Some(err) = &self.error {
                 ui.add_space(6.0);
                 ui.label(RichText::new(err).color(RED));
@@ -262,12 +283,23 @@ impl eframe::App for HistoryApp {
             let mut paste_id = None;
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 for it in &self.items {
+                    let thumb = self.thumbs.get(&it.id).cloned();
                     let row = egui::Frame::group(ui.style()).inner_margin(egui::Margin::symmetric(10, 8));
                     row.show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            if let Some(tex) = thumb {
+                                // 最长边约 72，保持比例
+                                let size = tex.resolution_vec2();
+                                let scale = 72.0 / size.x.max(size.y).max(1.0);
+                                ui.image((tex.id(), size * scale));
+                            }
                             ui.vertical(|ui| {
                                 ui.set_min_width((ui.available_width() - 72.0).max(80.0));
-                                ui.label(RichText::new(&it.preview).strong());
+                                if it.kind == "图片" {
+                                    ui.label(RichText::new(format!("图片 {}", it.preview)).strong());
+                                } else {
+                                    ui.label(RichText::new(&it.preview).strong());
+                                }
                                 ui.label(RichText::new(format!("{} · {}", it.source, it.kind)).small().weak());
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -329,7 +361,8 @@ struct Form {
     force_switch: bool,
     clipboard_sync: bool,
     group: String,
-    hosts: String,
+    /// 对方地址，一项一个输入框；空列表 = 广播
+    hosts: Vec<String>,
 }
 
 struct App {
@@ -362,7 +395,7 @@ fn load_form() -> (Form, Option<String>) {
                 force_switch: c.force_switch,
                 clipboard_sync: c.clipboard_sync,
                 group: c.peer_group,
-                hosts: c.peer_hosts.join(", "),
+                hosts: c.peer_hosts,
             },
             None,
         ),
@@ -375,7 +408,7 @@ fn load_form() -> (Form, Option<String>) {
                 force_switch: true,
                 clipboard_sync: false,
                 group: String::new(),
-                hosts: String::new(),
+                hosts: Vec::new(),
             },
             Some(e),
         ),
@@ -490,7 +523,18 @@ impl App {
     }
 
     fn save_settings(&mut self) -> Result<(), String> {
-        let hosts = config::parse_hosts(&self.form.hosts)?;
+        let hosts: Vec<String> = self
+            .form
+            .hosts
+            .iter()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .collect();
+        for h in &hosts {
+            if h.contains(['"', '#', '[', ']', '=', '\n', '\r']) {
+                return Err(format!("地址 `{h}` 含有不允许的字符"));
+            }
+        }
         let f = &self.form;
         config::set_flag("peer_check", f.peer_check)?;
         config::set_flag("force_switch", f.force_switch)?;
@@ -502,6 +546,8 @@ impl App {
             platform::autostart(f.autostart)?;
             self.autostart_now = f.autostart;
         }
+        // 去掉空白行，界面和文件保持一致
+        self.form.hosts = hosts;
         Ok(())
     }
 
@@ -681,7 +727,7 @@ impl App {
             ui.add_enabled_ui(self.form.peer_check, |ui| {
                 ui.checkbox(&mut self.form.force_switch, "对面没响应时允许强制切换");
             });
-            ui.checkbox(&mut self.form.clipboard_sync, "切换时同步剪切板到对面");
+            ui.checkbox(&mut self.form.clipboard_sync, "同步剪切板");
             ui.add_enabled_ui(self.form.peer_check || self.form.clipboard_sync, |ui| {
                 ui.label("分组名");
                 ui.add(
@@ -689,12 +735,31 @@ impl App {
                         .hint_text("可选")
                         .desired_width(f32::INFINITY),
                 );
-                ui.label("对方地址");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.form.hosts)
-                        .hint_text("IP/主机名，多个用逗号隔开；空=广播")
-                        .desired_width(f32::INFINITY),
-                );
+                ui.label("对方地址（空 = 广播）");
+                let mut remove = None;
+                for (i, host) in self.form.hosts.iter_mut().enumerate() {
+                    // 先占「删除」，输入框吃剩余宽度，避免把按钮挤出窗口
+                    ui.horizontal(|ui| {
+                        let del = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let clicked = ui.button("删除").clicked();
+                            ui.add(
+                                egui::TextEdit::singleline(host)
+                                    .hint_text("IP 或主机名")
+                                    .desired_width(ui.available_width()),
+                            );
+                            clicked
+                        });
+                        if del.inner {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove {
+                    self.form.hosts.remove(i);
+                }
+                if ui.button("添加地址").clicked() {
+                    self.form.hosts.push(String::new());
+                }
             });
         });
 
