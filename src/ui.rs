@@ -24,22 +24,21 @@ thread_local! {
 fn spawn(arg: &str) -> Result<Child, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     #[cfg(windows)]
-    {
-        // 允许新窗口抢到前台，否则只会在任务栏里闪一下
-        #[link(name = "user32")]
-        extern "system" {
-            fn AllowSetForegroundWindow(pid: u32) -> i32;
-        }
-        unsafe { AllowSetForegroundWindow(u32::MAX) }; // ASFW_ANY
-    }
+    allow_foreground(u32::MAX); // ASFW_ANY：允许新窗口抢前台
     Command::new(exe).arg(arg).spawn().map_err(|e| format!("无法打开窗口：{e}"))
 }
 
-fn ensure_child(slot: &'static std::thread::LocalKey<RefCell<Option<Child>>>, arg: &str) -> Result<(), String> {
+/// 已在运行则把窗口拉到前台；否则新开一个
+fn ensure_child(
+    slot: &'static std::thread::LocalKey<RefCell<Option<Child>>>,
+    arg: &str,
+    title: &str,
+) -> Result<(), String> {
     slot.with(|c| {
         let mut c = c.borrow_mut();
         if let Some(child) = c.as_mut() {
             if matches!(child.try_wait(), Ok(None)) {
+                focus_window(child.id(), title);
                 return Ok(());
             }
         }
@@ -48,14 +47,77 @@ fn ensure_child(slot: &'static std::thread::LocalKey<RefCell<Option<Child>>>, ar
     })
 }
 
-/// 打开设置窗口；已经开着就什么都不做
+/// 打开设置窗口；已打开则提到前台
 pub fn open_settings() -> Result<(), String> {
-    ensure_child(&SETTINGS_CHILD, "ui-settings")
+    ensure_child(&SETTINGS_CHILD, "ui-settings", "easyflow")
 }
 
-/// 打开剪切板历史窗口
+/// 打开剪切板历史；已打开则提到前台
 pub fn open_history() -> Result<(), String> {
-    ensure_child(&HISTORY_CHILD, "ui-history")
+    ensure_child(&HISTORY_CHILD, "ui-history", "easyflow 剪切板历史")
+}
+
+#[cfg(windows)]
+fn allow_foreground(pid: u32) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn AllowSetForegroundWindow(pid: u32) -> i32;
+    }
+    unsafe { AllowSetForegroundWindow(pid) };
+}
+
+/// 把已打开的设置 / 历史窗口提到最前（避免埋在别的窗口下面）
+fn focus_window(pid: u32, _title: &str) {
+    #[cfg(windows)]
+    {
+        type Hwnd = *mut std::ffi::c_void;
+        struct Find {
+            pid: u32,
+            hwnd: Hwnd,
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn EnumWindows(cb: Option<unsafe extern "system" fn(Hwnd, isize) -> i32>, p: isize) -> i32;
+            fn GetWindowThreadProcessId(h: Hwnd, pid: *mut u32) -> u32;
+            fn IsWindowVisible(h: Hwnd) -> i32;
+            fn GetWindow(h: Hwnd, cmd: u32) -> Hwnd;
+            fn ShowWindow(h: Hwnd, cmd: i32) -> i32;
+            fn SetForegroundWindow(h: Hwnd) -> i32;
+        }
+        // 按子进程 PID 找可见的顶层窗口（设置窗口标题也叫 easyflow，不能用 FindWindow，会撞上托盘隐藏窗）
+        unsafe extern "system" fn each(h: Hwnd, p: isize) -> i32 {
+            let find = &mut *(p as *mut Find);
+            let mut wpid = 0u32;
+            GetWindowThreadProcessId(h, &mut wpid);
+            if wpid != find.pid || IsWindowVisible(h) == 0 {
+                return 1;
+            }
+            if !GetWindow(h, 4).is_null() {
+                // GW_OWNER：有 owner 的不是主窗口
+                return 1;
+            }
+            find.hwnd = h;
+            0
+        }
+        let mut find = Find { pid, hwnd: std::ptr::null_mut() };
+        unsafe {
+            EnumWindows(Some(each), &mut find as *mut _ as isize);
+            if find.hwnd.is_null() {
+                return;
+            }
+            allow_foreground(pid);
+            ShowWindow(find.hwnd, 9); // SW_RESTORE
+            SetForegroundWindow(find.hwnd);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // 用 System Events 把该进程设为前台（不新开窗口）
+        let script = format!(
+            "tell application \"System Events\" to set frontmost of first process whose unix id is {pid} to true"
+        );
+        let _ = Command::new("osascript").args(["-e", &script]).status();
+    }
 }
 
 /// 第一次运行：打开向导窗口并等它关闭。返回配置是否已经可用（用户中途关掉则为 false）
