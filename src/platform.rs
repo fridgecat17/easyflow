@@ -171,6 +171,39 @@ mod win {
             Err(String::from_utf8_lossy(&st.stderr).trim().to_string())
         }
     }
+
+    /// 放行本程序入站（心跳 UDP / 剪切板 TCP）。无管理员权限时可能失败，失败就忽略。
+    pub fn ensure_lan_firewall() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let Ok(exe) = std::env::current_exe() else { return };
+        let exe = exe.to_string_lossy().replace('/', "\\");
+        let _ = Command::new("netsh")
+            .args(["advfirewall", "firewall", "delete", "rule", "name=easyflow"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let out = Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                "name=easyflow",
+                "dir=in",
+                "action=allow",
+                &format!("program={exe}"),
+                "enable=yes",
+                "profile=any",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if out.map(|o| !o.status.success()).unwrap_or(true) {
+            eprintln!(
+                "未能自动添加防火墙规则。若 Mac 能看到本机、本机看不到 Mac，请在 Windows 防火墙里允许 easyflow，或放行 UDP 47653 / TCP 47654。"
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -318,6 +351,8 @@ mod mac {
     }
 
     /// 只增删 LaunchAgent 文件，下次登录生效；不会在这里立刻再启动一个实例。
+    pub fn ensure_lan_firewall() {}
+
     pub fn autostart(enable: bool) -> Result<(), String> {
         use std::process::Command;
         let plist = plist_path()?;

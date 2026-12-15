@@ -127,7 +127,21 @@ impl Peers {
         let new_group = fnv1a(group);
         let group_changed = s.group != new_group;
         s.group = new_group;
-        s.hosts = hosts.to_vec();
+        let mut merged = hosts.to_vec();
+        // 配置重载时保留当前仍在线的同组 IP，避免查找结果被空 peer_hosts 冲掉
+        if !group_changed {
+            for slot in self.slots.lock().unwrap().iter() {
+                if let Some(a) = slot.addr {
+                    if slot.seen.is_some_and(|t| t.elapsed() < ALIVE) {
+                        let ip = a.ip().to_string();
+                        if !merged.iter().any(|h| h == &ip || parse_ip_only(h) == Some(a.ip())) {
+                            merged.push(ip);
+                        }
+                    }
+                }
+            }
+        }
+        s.hosts = merged;
         if group_changed {
             *self.slots.lock().unwrap() = std::array::from_fn(|_| Slot::default());
             self.discovered.lock().unwrap().clear();
@@ -339,18 +353,18 @@ impl Peers {
                 s.host = host;
             }
         }
+        // 只要见到同组心跳就记下来并回连：对方在查找时我们也能被找到并持续发
+        let ip = src.ip();
         if self.discovering() {
-            let ip = src.ip();
             let mut d = self.discovered.lock().unwrap();
             if !d.contains(&ip) {
                 d.push(ip);
             }
-            // 查找中立刻纳入发送列表，后续可少靠广播
-            let mut s = self.settings.lock().unwrap();
-            let ip_s = ip.to_string();
-            if !s.hosts.iter().any(|h| h == &ip_s || parse_ip_only(h) == Some(ip)) {
-                s.hosts.push(ip_s);
-            }
+        }
+        let mut s = self.settings.lock().unwrap();
+        let ip_s = ip.to_string();
+        if !s.hosts.iter().any(|h| h == &ip_s || parse_ip_only(h) == Some(ip)) {
+            s.hosts.push(ip_s);
         }
     }
 

@@ -100,6 +100,8 @@ impl Watcher {
             }
         } else {
             if self.peers.is_none() {
+                #[cfg(windows)]
+                platform::ensure_lan_firewall();
                 self.peers = Peers::start();
                 if self.peers.is_none() {
                     eprintln!("无法监听心跳端口，在线检查 / 剪切板同步可能不可用");
