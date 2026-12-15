@@ -13,7 +13,7 @@ hidapi = { version = "2", default-features = false, features = ["macos-shared-de
 # 设置 / 向导窗口（egui）+ 剪切板同步（arboard）。只在带图形界面的平台上编译
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 arboard = "3"
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "system_fonts"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "system_fonts", "clipboard"] }
 
 [profile.release]
 opt-level = "z"
