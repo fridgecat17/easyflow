@@ -506,39 +506,70 @@ impl eframe::App for HistoryApp {
                     let thumb = self.thumbs.get(&it.id).cloned();
                     let row = egui::Frame::group(ui.style()).inner_margin(egui::Margin::symmetric(10, 8));
                     row.show(ui, |ui| {
-                        // horizontal 按内容定高；文字宽度预留按钮，避免重叠或被 ScrollArea 撑满整窗
+                        // 三列定宽，类似 CSS grid：缩略图 | 文字(弹性) | 按钮
+                        // 用 allocate_ui 按像素切好，不再靠嵌套 horizontal / right_to_left 猜剩余宽度
+                        const THUMB: f32 = 56.0;
+                        const BTN_W: f32 = 80.0;
+                        const ROW_H: f32 = 56.0;
+                        let gap = ui.spacing().item_spacing.x;
+                        let total = ui.available_width();
+                        let thumb_w = if thumb.is_some() { THUMB + gap } else { 0.0 };
+                        let text_w = (total - thumb_w - BTN_W - gap).max(48.0);
+
                         ui.horizontal(|ui| {
+                            ui.set_min_height(ROW_H);
                             if let Some(tex) = thumb {
-                                let size = tex.resolution_vec2();
-                                let scale = 56.0 / size.x.max(size.y).max(1.0);
-                                ui.image((tex.id(), size * scale));
-                            }
-                            let text_w = (ui.available_width() - 68.0).max(40.0);
-                            ui.vertical(|ui| {
-                                ui.set_width(text_w);
-                                let title = if it.kind == "图片" {
-                                    format!("图片 {}", it.preview)
-                                } else {
-                                    it.preview.clone()
-                                };
-                                // 不用 Label::truncate()：它自带一层悬停提示，再叠加 on_hover 会「多层」
-                                let resp = ui.add(
-                                    egui::Label::new(RichText::new(&title).strong()).sense(egui::Sense::hover()),
-                                );
-                                if resp.hovered() {
-                                    let tip = self.tip_for(it.id, &title);
-                                    resp.on_hover_ui(|ui| {
-                                        ui.set_max_width(420.0);
-                                        ui.label(tip);
+                                ui.allocate_ui(egui::vec2(THUMB, ROW_H), |ui| {
+                                    ui.centered_and_justified(|ui| {
+                                        ui.add(
+                                            egui::Image::new((tex.id(), egui::vec2(THUMB, THUMB)))
+                                                .fit_to_exact_size(egui::vec2(THUMB, THUMB)),
+                                        );
                                     });
-                                }
-                                ui.label(
-                                    RichText::new(format!("{} · {}", it.source, it.kind)).small().weak(),
-                                );
-                            });
-                            if ui.button("复制").clicked() {
-                                paste_id = Some(it.id);
+                                });
                             }
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(text_w, ROW_H),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_width(text_w);
+                                        let title = if it.kind == "图片" {
+                                            format!("图片 {}", it.preview)
+                                        } else {
+                                            it.preview.clone()
+                                        };
+                                        // truncate 单行；完整内容放自定义悬停层（不用 Label 自带 tip）
+                                        let resp = ui.add(
+                                            egui::Label::new(RichText::new(&title).strong())
+                                                .truncate()
+                                                .sense(egui::Sense::hover()),
+                                        );
+                                        if resp.hovered() {
+                                            let tip = self.tip_for(it.id, &title);
+                                            resp.show_tooltip_ui(|ui| {
+                                                ui.set_max_width(420.0);
+                                                ui.label(tip);
+                                            });
+                                        }
+                                        ui.label(
+                                            RichText::new(format!("{} · {}", it.source, it.kind))
+                                                .small()
+                                                .weak(),
+                                        );
+                                    });
+                                },
+                            );
+                            // 只占固定宽高槽位，按钮本身不拉伸（centered_and_justified 会把子控件拉满）
+                            ui.allocate_ui(egui::vec2(BTN_W, ROW_H), |ui| {
+                                let btn = egui::Button::new("复制");
+                                let size = egui::vec2(BTN_W, 28.0);
+                                let (rect, _) = ui.allocate_exact_size(egui::vec2(BTN_W, ROW_H), egui::Sense::hover());
+                                let btn_rect = egui::Rect::from_center_size(rect.center(), size);
+                                if ui.put(btn_rect, btn).clicked() {
+                                    paste_id = Some(it.id);
+                                }
+                            });
                         });
                     });
                     ui.add_space(4.0);
