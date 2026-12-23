@@ -1,0 +1,19 @@
+[Unit]
+Description=easyflow clipboard relay (localhost only, SSH tunnel)
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/easyflow-relay
+Environment=EASYFLOW_RELAY_PORT=47657
+Environment=EASYFLOW_RELAY_TOKEN=/opt/easyflow-relay/token
+ExecStart=/usr/bin/python3 /opt/easyflow-relay/easyflow-relay.py
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -16,6 +16,9 @@
 # clipboard_sync = true         # 同步剪切板（贴边时发文字/图片，TCP 47654）
 # peer_group = "my-desk"        # 分组标签，防串线（不是密码）
 # peer_hosts = ["192.168.1.23"]  # 由设置里「查找设备」写入；平时只往这些地址发
+# clip_relay_ssh = "my-vps"     # 可选：SSH 中转 Host（写你自己的 ~/.ssh/config 别名）
+# clip_relay_token = "change-me" # 与服务器 token 相同；只放本机 easyflow.toml，勿提交
+# clip_relay_port = 47657       # 中转端口（服务器只绑 127.0.0.1）
 
 # ---- 示例：Win 左（通道 1），Mac 右（通道 2）----
 [edges]

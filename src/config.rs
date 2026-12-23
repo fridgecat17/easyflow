@@ -49,6 +49,12 @@ pub struct Config {
     pub peer_hosts: Vec<String>,
     /// 贴边时同步剪切板（文字 / 图片）。默认关；两边都要开
     pub clipboard_sync: bool,
+    /// SSH 中转主机（~/.ssh/config 的 Host，或 user@host）。空 = 不走中转
+    pub clip_relay_ssh: String,
+    /// 中转口令，须与服务器 token 一致；只放本机配置
+    pub clip_relay_token: String,
+    /// 中转端口（服务器与本机 SSH 转发共用）
+    pub clip_relay_port: u16,
 }
 
 impl Config {
@@ -67,6 +73,9 @@ impl Config {
             peer_group: String::new(),
             peer_hosts: Vec::new(),
             clipboard_sync: false,
+            clip_relay_ssh: String::new(),
+            clip_relay_token: String::new(),
+            clip_relay_port: 47657,
         };
         let mut section = String::new();
 
@@ -120,6 +129,15 @@ impl Config {
                     "peer_group" => cfg.peer_group = string(v, ln)?,
                     "peer_hosts" => cfg.peer_hosts = str_array(v, ln)?,
                     "clipboard_sync" => cfg.clipboard_sync = boolean(v, ln)?,
+                    "clip_relay_ssh" => cfg.clip_relay_ssh = string(v, ln)?,
+                    "clip_relay_token" => cfg.clip_relay_token = string(v, ln)?,
+                    "clip_relay_port" => {
+                        let p = num(v, ln)?;
+                        if p == 0 || p > 65535 {
+                            return Err(format!("第 {ln} 行：clip_relay_port 无效"));
+                        }
+                        cfg.clip_relay_port = p as u16;
+                    }
                     "self_channel" => {
                         let ch = num(v, ln)?;
                         if !(1..=9).contains(&ch) {
@@ -188,6 +206,15 @@ pub fn save(me: u8, edges: &[(Edge, u8)]) -> Result<PathBuf, String> {
         if !old.peer_hosts.is_empty() {
             let hosts: Vec<String> = old.peer_hosts.iter().map(|h| format!("\"{h}\"")).collect();
             text.push_str(&format!("peer_hosts = [{}]\n", hosts.join(", ")));
+        }
+        if !old.clip_relay_ssh.is_empty() {
+            text.push_str(&format!("clip_relay_ssh = \"{}\"\n", old.clip_relay_ssh));
+        }
+        if !old.clip_relay_token.is_empty() {
+            text.push_str(&format!("clip_relay_token = \"{}\"\n", old.clip_relay_token));
+        }
+        if old.clip_relay_port != 47657 {
+            text.push_str(&format!("clip_relay_port = {}\n", old.clip_relay_port));
         }
     }
     text.push_str("[edges]\n");
@@ -354,6 +381,11 @@ mod tests {
         assert!(Config::parse("peer_group = office\n").is_err());
         let d = Config::parse("").unwrap();
         assert!(d.peer_group.is_empty() && d.peer_hosts.is_empty());
+        assert!(d.clip_relay_ssh.is_empty() && d.clip_relay_token.is_empty());
+        assert_eq!(d.clip_relay_port, 47657);
+        let r = Config::parse("clip_relay_ssh = \"my-vps\"\nclip_relay_token = \"abc\"\nclip_relay_port = 47657\n").unwrap();
+        assert_eq!(r.clip_relay_ssh, "my-vps");
+        assert_eq!(r.clip_relay_token, "abc");
     }
 
     #[test]

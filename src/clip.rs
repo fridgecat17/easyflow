@@ -3,6 +3,7 @@
 //! - 托盘运行期间始终记录本机复制（约 40 条，重启清空）；历史窗口走本机 [`API_PORT`]
 //! - 开启 `clipboard_sync` 后才监听 / 发送局域网同步（端口 [`PORT`]）
 
+use crate::clip_relay::RelayLink;
 use crate::peers;
 use arboard::{Clipboard, ImageData};
 use std::collections::VecDeque;
@@ -34,6 +35,10 @@ pub struct ClipHub {
     stopped: AtomicBool,
     /// 局域网接收线程的停止开关；None = 当前没在同步
     lan_stop: Mutex<Option<Arc<AtomicBool>>>,
+    /// SSH 中转；None = 未配置或未开启同步
+    relay: Mutex<Option<Arc<RelayLink>>>,
+    /// 当前中转配置指纹，避免反复重连
+    relay_key: Mutex<String>,
     history: Mutex<History>,
     /// 上次已经记入历史的内容指纹，避免重复
     last_fp: AtomicU64,
@@ -68,6 +73,8 @@ impl ClipHub {
             self_ch: AtomicU8::new(0),
             stopped: AtomicBool::new(false),
             lan_stop: Mutex::new(None),
+            relay: Mutex::new(None),
+            relay_key: Mutex::new(String::new()),
             history: Mutex::new(History { next_id: 1, entries: VecDeque::new() }),
             last_fp: AtomicU64::new(0),
             ignore_fp: AtomicU64::new(0),
@@ -82,6 +89,7 @@ impl ClipHub {
     pub fn stop(self: &Arc<Self>) {
         self.stopped.store(true, Ordering::Relaxed);
         self.set_lan_sync(false);
+        self.stop_relay();
         let _ = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], API_PORT)), Duration::from_millis(200));
     }
 
@@ -113,6 +121,90 @@ impl ClipHub {
             stop.store(true, Ordering::Relaxed);
             drop(slot);
             let _ = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], PORT)), Duration::from_millis(200));
+        }
+    }
+
+    fn stop_relay(&self) {
+        if let Some(r) = self.relay.lock().unwrap().take() {
+            r.stop();
+        }
+        self.relay_key.lock().unwrap().clear();
+    }
+
+    /// 开启 / 关闭 SSH 中转。ssh 或 token 为空则关闭。
+    pub fn set_relay(self: &Arc<Self>, on: bool, ssh: &str, token: &str, port: u16) {
+        let ssh = ssh.trim();
+        let token = token.trim();
+        if !on || ssh.is_empty() || token.is_empty() {
+            self.stop_relay();
+            return;
+        }
+        let key = format!(
+            "{ssh}|{token}|{port}|{}|{:016x}",
+            self.self_ch.load(Ordering::Relaxed),
+            self.group.load(Ordering::Relaxed)
+        );
+        {
+            let cur = self.relay_key.lock().unwrap();
+            if *cur == key && self.relay.lock().unwrap().is_some() {
+                return;
+            }
+        }
+        self.stop_relay();
+        let group = {
+            // group_hash 存在 AtomicU64；中转房间用配置原文更直观，这里用十六进制分组哈希
+            format!("{:016x}", self.group.load(Ordering::Relaxed))
+        };
+        let ch = self.self_ch.load(Ordering::Relaxed);
+        let hub = Arc::clone(self);
+        let link = RelayLink::start(
+            ssh.to_string(),
+            token.to_string(),
+            port,
+            group,
+            ch,
+            Arc::new(move |packet| hub.ingest_packet(&packet)),
+        );
+        *self.relay.lock().unwrap() = Some(link);
+        *self.relay_key.lock().unwrap() = key;
+    }
+
+    fn ingest_packet(&self, packet: &[u8]) {
+        match decode(packet, self.group.load(Ordering::Relaxed)) {
+            Ok((from_ch, payload)) => {
+                if let Err(e) = self.apply_remote(from_ch, &payload) {
+                    eprintln!("写入剪切板失败: {e}");
+                }
+            }
+            Err(e) => eprintln!("接收中转剪切板失败: {e}"),
+        }
+    }
+
+    /// 先尝试局域网直连；全部失败且中转可用时改走中转。
+    pub fn push_clipboard_now(&self, ips: &[IpAddr], group: &str, from_ch: u8) {
+        let Ok(Some(payload)) = read_local() else { return };
+        let g = peers::group_hash(group);
+        let relay_on = self.relay.lock().unwrap().is_some();
+        let lan_timeout = if relay_on { Duration::from_millis(700) } else { IO_TIMEOUT };
+        let mut lan_ok = false;
+        for ip in ips {
+            let addr = SocketAddr::new(*ip, PORT);
+            match send_payload_timeout(addr, g, from_ch, &payload, lan_timeout) {
+                Ok(()) => lan_ok = true,
+                Err(e) => eprintln!("发送剪切板到 {addr} 失败: {e}"),
+            }
+        }
+        if lan_ok {
+            return;
+        }
+        let Ok(packet) = encode(g, from_ch, &payload) else { return };
+        let relay = self.relay.lock().unwrap().clone();
+        if let Some(r) = relay {
+            if let Err(e) = r.send_clip(&packet) {
+                eprintln!("经中转发送剪切板失败: {e}");
+            }
+        } else if ips.is_empty() {
+            eprintln!("剪切板同步：还不知道对方地址，且未配置中转");
         }
     }
 
@@ -665,9 +757,19 @@ fn decode(buf: &[u8], expect_group: u64) -> Result<(u8, Payload), String> {
 }
 
 fn send_payload(addr: SocketAddr, group: u64, from_ch: u8, payload: &Payload) -> Result<(), String> {
+    send_payload_timeout(addr, group, from_ch, payload, IO_TIMEOUT)
+}
+
+fn send_payload_timeout(
+    addr: SocketAddr,
+    group: u64,
+    from_ch: u8,
+    payload: &Payload,
+    timeout: Duration,
+) -> Result<(), String> {
     let bytes = encode(group, from_ch, payload)?;
-    let mut stream = TcpStream::connect_timeout(&addr, IO_TIMEOUT).map_err(|e| e.to_string())?;
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
+    let _ = stream.set_write_timeout(Some(timeout.max(IO_TIMEOUT)));
     stream.write_all(&bytes).map_err(|e| e.to_string())?;
     let _ = stream.shutdown(Shutdown::Both);
     Ok(())
@@ -729,6 +831,8 @@ mod tests {
             self_ch: AtomicU8::new(1),
             stopped: AtomicBool::new(false),
             lan_stop: Mutex::new(None),
+            relay: Mutex::new(None),
+            relay_key: Mutex::new(String::new()),
             history: Mutex::new(History { next_id: 1, entries: VecDeque::new() }),
             last_fp: AtomicU64::new(0),
             ignore_fp: AtomicU64::new(0),

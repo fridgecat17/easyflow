@@ -4,6 +4,8 @@
 
 #[cfg(any(windows, target_os = "macos"))]
 mod clip;
+#[cfg(any(windows, target_os = "macos"))]
+mod clip_relay;
 mod config;
 #[cfg(windows)]
 mod gui;

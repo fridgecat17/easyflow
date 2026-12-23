@@ -135,6 +135,12 @@ impl Watcher {
                         c.set_self(ch);
                     }
                 }
+                c.set_relay(
+                    self.cfg.clipboard_sync,
+                    &self.cfg.clip_relay_ssh,
+                    &self.cfg.clip_relay_token,
+                    self.cfg.clip_relay_port,
+                );
             }
         }
     }
@@ -192,7 +198,8 @@ impl Watcher {
             }
             let Some(peers) = &self.peers else { return };
             let ips = peers.clipboard_ips(ch);
-            if ips.is_empty() {
+            let relay = !self.cfg.clip_relay_ssh.is_empty() && !self.cfg.clip_relay_token.is_empty();
+            if ips.is_empty() && !relay {
                 eprintln!(
                     "剪切板同步：还不知道通道 {ch} 的地址（对面需开 easyflow；对方地址请填局域网 IP，主机名在 Windows 上经常解析失败）"
                 );
@@ -200,15 +207,12 @@ impl Watcher {
             }
             let group = self.cfg.peer_group.clone();
             let from = self.cfg.self_channel.unwrap_or_else(|| peers.self_channel());
-            if let Some(c) = &self.clip {
-                if from != 0 {
-                    c.set_self(from);
-                }
+            let Some(hub) = self.clip.clone() else { return };
+            if from != 0 {
+                hub.set_self(from);
             }
             std::thread::spawn(move || {
-                for ip in ips {
-                    clip::push_to(ip, &group, from);
-                }
+                hub.push_clipboard_now(&ips, &group, from);
             });
         }
         #[cfg(not(any(windows, target_os = "macos")))]
