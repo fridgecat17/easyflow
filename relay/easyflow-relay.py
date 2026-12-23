@@ -18,6 +18,7 @@ MAGIC = "EASYRELAY1"
 MAX_FRAME = 8 * 1024 * 1024 + 64
 KIND_CLIP = 1
 KIND_PING = 2
+KIND_PRESENCE = 3
 
 _lock = threading.Lock()
 _rooms: dict[str, list["Client"]] = {}
@@ -98,6 +99,23 @@ def peers_of(client: Client) -> list[Client]:
         return [c for c in _rooms.get(client.group, []) if c is not client]
 
 
+def room_channels(group: str) -> bytes:
+    with _lock:
+        chans = sorted({c.channel for c in _rooms.get(group, []) if c.channel})
+    return ",".join(chans).encode("utf-8")
+
+
+def broadcast_presence(group: str) -> None:
+    payload = room_channels(group)
+    with _lock:
+        targets = list(_rooms.get(group, []))
+    for c in targets:
+        try:
+            c.send_frame(KIND_PRESENCE, payload)
+        except OSError:
+            pass
+
+
 class Handler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         sock: socket.socket = self.request
@@ -118,6 +136,7 @@ class Handler(socketserver.BaseRequestHandler):
             sock.settimeout(120)
             client = Client(sock, group, channel or "?")
             join_room(client)
+            broadcast_presence(group)
             while True:
                 hdr = read_exact(sock, 5)
                 kind, n = struct.unpack("!BI", hdr)
@@ -139,6 +158,7 @@ class Handler(socketserver.BaseRequestHandler):
         finally:
             if client is not None:
                 leave_room(client)
+                broadcast_presence(client.group)
             try:
                 sock.close()
             except OSError:

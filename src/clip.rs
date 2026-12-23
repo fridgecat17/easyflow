@@ -306,11 +306,29 @@ impl ClipHub {
                     stream.write_all(msg.as_bytes()).map_err(|e| e.to_string())?;
                 }
             }
+        } else if cmd == "RELAY" {
+            stream.write_all(self.relay_status_text().as_bytes()).map_err(|e| e.to_string())?;
         } else {
             stream.write_all(b"ERR unknown\n").map_err(|e| e.to_string())?;
         }
         let _ = stream.shutdown(Shutdown::Both);
         Ok(())
+    }
+
+    fn relay_status_text(&self) -> String {
+        let self_ch = self.self_ch.load(Ordering::Relaxed);
+        let relay = self.relay.lock().unwrap().clone();
+        match relay {
+            None => format!("OK\nconfigured 0\nconnected 0\nself {self_ch}\nchannels\n"),
+            Some(r) => {
+                let chans: Vec<String> = r.channels().into_iter().map(|c| c.to_string()).collect();
+                format!(
+                    "OK\nconfigured 1\nconnected {}\nself {self_ch}\nchannels {}\n",
+                    if r.connected() { 1 } else { 0 },
+                    chans.join(",")
+                )
+            }
+        }
     }
 
     fn list_lines(&self) -> Vec<String> {
@@ -442,6 +460,57 @@ pub struct HistItem {
     pub source: String,
     pub kind: String,
     pub preview: String,
+}
+
+/// 设置窗口用来显示中继是否连上、对面通道是否在房间里
+#[derive(Clone, Debug, Default)]
+pub struct RelayStatus {
+    pub configured: bool,
+    pub connected: bool,
+    pub self_ch: u8,
+    pub channels: Vec<u8>,
+}
+
+/// 向托盘进程要中继状态。
+pub fn api_relay() -> Result<RelayStatus, String> {
+    let mut stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], API_PORT)), Duration::from_secs(1))
+        .map_err(|_| "连不上剪切板服务（请确认托盘 / 菜单栏在运行）".to_string())?;
+    stream.write_all(b"RELAY\n").map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(stream);
+    let mut head = String::new();
+    reader.read_line(&mut head).map_err(|e| e.to_string())?;
+    let head = head.trim_end();
+    if head != "OK" {
+        return Err(head.strip_prefix("ERR ").unwrap_or(head).to_string());
+    }
+    let mut st = RelayStatus::default();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("configured ") {
+            st.configured = v.trim() == "1";
+        } else if let Some(v) = line.strip_prefix("connected ") {
+            st.connected = v.trim() == "1";
+        } else if let Some(v) = line.strip_prefix("self ") {
+            st.self_ch = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("channels") {
+            for part in v.trim().split(',') {
+                if let Ok(n) = part.trim().parse::<u8>() {
+                    if n != 0 && !st.channels.contains(&n) {
+                        st.channels.push(n);
+                    }
+                }
+            }
+        }
+    }
+    Ok(st)
 }
 
 /// 向正在运行的托盘进程要历史列表

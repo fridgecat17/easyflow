@@ -794,6 +794,8 @@ struct App {
     last_peer_poll: Instant,
     /// 上次是否在查找中；用于查找结束时自动写入找到的地址
     was_discovering: bool,
+    /// 中继在线状态；None = 还没问到（旧进程或服务未起来）
+    relay: Option<clip::RelayStatus>,
 }
 
 fn load_form() -> (Form, Option<String>) {
@@ -875,6 +877,7 @@ impl App {
             peer_list: Vec::new(),
             last_peer_poll: Instant::now() - Duration::from_secs(60),
             was_discovering: false,
+            relay: None,
         };
         app.poll_peers(true);
         app
@@ -893,6 +896,7 @@ impl App {
         if let Ok(list) = peers::api_list() {
             self.peer_list = list;
         }
+        self.relay = clip::api_relay().ok();
         if self.was_discovering && !self.discovering {
             let n = self.peer_list.iter().filter(|p| p.online || p.channel != 0).count();
             let _ = self.persist_found_hosts();
@@ -906,6 +910,50 @@ impl App {
             ));
         }
         self.was_discovering = self.discovering;
+    }
+
+    fn relay_peer_channels(&self) -> Vec<u8> {
+        let Some(st) = &self.relay else { return Vec::new() };
+        if !st.connected {
+            return Vec::new();
+        }
+        st.channels.iter().copied().filter(|c| *c != 0 && *c != st.self_ch).collect()
+    }
+
+    fn peer_on_relay(&self, p: &peers::FoundPeer, relay_peers: &[u8]) -> bool {
+        if relay_peers.is_empty() {
+            return false;
+        }
+        if p.channel != 0 {
+            return relay_peers.contains(&p.channel);
+        }
+        // 局域网没学到通道号时：列表里只有这一台、中继上也只有一台对面，就标成中继在线
+        self.peer_list.len() == 1 && relay_peers.len() == 1
+    }
+
+    fn relay_status_line(&self, ui: &mut egui::Ui) {
+        if !self.form.clipboard_sync {
+            return;
+        }
+        let Some(st) = &self.relay else {
+            ui.label(RichText::new("中继：状态未知（需菜单栏程序在运行）").weak());
+            return;
+        };
+        if !st.configured {
+            return;
+        }
+        let (text, color) = if !st.connected {
+            ("中继：未连接".to_string(), Color32::from_rgb(140, 140, 140))
+        } else {
+            let peers = self.relay_peer_channels();
+            if peers.is_empty() {
+                ("中继：已连接，对方未上线".to_string(), Color32::from_rgb(180, 140, 40))
+            } else {
+                let names: Vec<String> = peers.iter().map(|c| format!("通道 {c}")).collect();
+                (format!("中继：已连接，{} 在线", names.join("、")), GREEN)
+            }
+        };
+        ui.label(RichText::new(text).color(color));
     }
 
     fn persist_found_hosts(&mut self) -> Result<(), String> {
@@ -1166,6 +1214,7 @@ impl App {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("局域网").strong());
             ui.label(RichText::new("在线检查需同一局域网；剪切板无法互 ping 时可配中转。直连不加密。").weak());
+            self.relay_status_line(ui);
             ui.checkbox(&mut self.form.peer_check, "在线检查（睡眠 / 关机保护）");
             ui.add_enabled_ui(self.form.peer_check, |ui| {
                 ui.checkbox(&mut self.form.force_switch, "对面没响应时允许强制切换");
@@ -1223,6 +1272,7 @@ impl App {
                 if self.peer_list.is_empty() {
                     ui.label(RichText::new("还没有设备。两边填相同分组名后点「查找设备」。").weak());
                 } else {
+                    let relay_peers = self.relay_peer_channels();
                     for p in &self.peer_list {
                         let ch = if p.channel == 0 {
                             "—".into()
@@ -1230,15 +1280,20 @@ impl App {
                             format!("通道 {}", p.channel)
                         };
                         let name = p.host.as_deref().unwrap_or("");
-                        let line = if name.is_empty() {
+                        let mut line = if name.is_empty() {
                             format!("{ch}  ·  {}", p.ip)
                         } else {
                             format!("{ch}  ·  {}  ·  {}", p.ip, name)
                         };
-                        let color = if p.online { GREEN } else { Color32::from_rgb(140, 140, 140) };
+                        let relay_hit = self.peer_on_relay(p, &relay_peers);
+                        if !p.online && relay_hit {
+                            line.push_str("  ·  中继在线");
+                        }
+                        let color = if p.online || relay_hit { GREEN } else { Color32::from_rgb(140, 140, 140) };
                         ui.label(RichText::new(line).color(color));
                     }
                 }
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
             });
         });
 

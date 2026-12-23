@@ -1,6 +1,6 @@
 //! 经 SSH 本地转发连接本机中转：局域网直连失败时同步剪切板。
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,12 +11,17 @@ use std::time::Duration;
 const MAGIC: &str = "EASYRELAY1";
 const KIND_CLIP: u8 = 1;
 const KIND_PING: u8 = 2;
+const KIND_PRESENCE: u8 = 3;
 const MAX_FRAME: usize = 8 * 1024 * 1024 + 64;
 
 pub struct RelayLink {
     stop: AtomicBool,
     ssh: Mutex<Option<Child>>,
     stream: Mutex<Option<TcpStream>>,
+    /// 握手成功且读循环还在
+    connected: AtomicBool,
+    /// 当前房间里的通道号（含本机）
+    channels: Mutex<Vec<u8>>,
 }
 
 impl RelayLink {
@@ -32,6 +37,8 @@ impl RelayLink {
             stop: AtomicBool::new(false),
             ssh: Mutex::new(None),
             stream: Mutex::new(None),
+            connected: AtomicBool::new(false),
+            channels: Mutex::new(Vec::new()),
         });
         let c = link.clone();
         thread::spawn(move || c.run(ssh_host, token, port, group, channel, on_clip));
@@ -40,12 +47,26 @@ impl RelayLink {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(s) = self.stream.lock().unwrap().take() {
-            let _ = s.shutdown(Shutdown::Both);
-        }
+        self.mark_down();
         if let Some(mut child) = self.ssh.lock().unwrap().take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+    }
+
+    pub fn connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    pub fn channels(&self) -> Vec<u8> {
+        self.channels.lock().unwrap().clone()
+    }
+
+    fn mark_down(&self) {
+        self.connected.store(false, Ordering::Relaxed);
+        self.channels.lock().unwrap().clear();
+        if let Some(s) = self.stream.lock().unwrap().take() {
+            let _ = s.shutdown(Shutdown::Both);
         }
     }
 
@@ -96,9 +117,14 @@ impl RelayLink {
         handshake(&mut stream, token, group, channel)?;
         let reader = stream.try_clone().map_err(|e| e.to_string())?;
         *self.stream.lock().unwrap() = Some(stream);
+        self.connected.store(true, Ordering::Relaxed);
+        self.channels.lock().unwrap().clear();
 
         let mut reader = reader;
-        while !self.stop.load(Ordering::Relaxed) {
+        let result = loop {
+            if self.stop.load(Ordering::Relaxed) {
+                break Ok(());
+            }
             match read_frame(&mut reader) {
                 Ok((KIND_PING, _)) => {
                     if let Some(s) = self.stream.lock().unwrap().as_mut() {
@@ -106,14 +132,15 @@ impl RelayLink {
                     }
                 }
                 Ok((KIND_CLIP, payload)) => on_clip(payload),
-                Ok(_) => return Err("未知中转帧".into()),
-                Err(e) => {
-                    *self.stream.lock().unwrap() = None;
-                    return Err(e);
+                Ok((KIND_PRESENCE, payload)) => {
+                    *self.channels.lock().unwrap() = parse_presence(&payload);
                 }
+                Ok(_) => break Err("未知中转帧".into()),
+                Err(e) => break Err(e),
             }
-        }
-        Ok(())
+        };
+        self.mark_down();
+        result
     }
 
     fn ensure_ssh(&self, ssh_host: &str, port: u16) -> Result<(), String> {
@@ -170,13 +197,25 @@ impl RelayLink {
 
 fn handshake(stream: &mut TcpStream, token: &str, group: &str, channel: u8) -> Result<(), String> {
     write!(stream, "{MAGIC}\n{token}\n{group}\n{channel}\n").map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-    let mut line = String::new();
-    reader.read_line(&mut line).map_err(|e| e.to_string())?;
-    if line.trim_end() == "OK" {
+    // 按字节读到换行，避免 BufReader 把紧随其后的在场帧吞掉
+    let mut line = Vec::new();
+    loop {
+        let mut b = [0u8; 1];
+        stream.read_exact(&mut b).map_err(|e| e.to_string())?;
+        if b[0] == b'\n' {
+            break;
+        }
+        if line.len() >= 512 {
+            return Err("中转握手响应太长".into());
+        }
+        line.push(b[0]);
+    }
+    let text = String::from_utf8_lossy(&line);
+    let text = text.trim_end_matches('\r');
+    if text == "OK" {
         Ok(())
     } else {
-        Err(format!("中转拒绝: {}", line.trim_end()))
+        Err(format!("中转拒绝: {text}"))
     }
 }
 
@@ -205,4 +244,32 @@ fn read_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), String> {
         stream.read_exact(&mut payload).map_err(|e| e.to_string())?;
     }
     Ok((kind, payload))
+}
+
+fn parse_presence(payload: &[u8]) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(payload) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for part in text.split(',') {
+        if let Ok(n) = part.trim().parse::<u8>() {
+            if n != 0 && !out.contains(&n) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_presence;
+
+    #[test]
+    fn parse_presence_channels() {
+        assert_eq!(parse_presence(b"1,2"), vec![1, 2]);
+        assert_eq!(parse_presence(b"2, 1, 2"), vec![2, 1]);
+        assert_eq!(parse_presence(b"?"), Vec::<u8>::new());
+        assert_eq!(parse_presence(b""), Vec::<u8>::new());
+    }
 }
