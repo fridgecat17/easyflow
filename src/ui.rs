@@ -1165,7 +1165,7 @@ impl App {
         ui.group(|ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("局域网").strong());
-            ui.label(RichText::new("需同一局域网，两边都开；不加密，共用网建议填分组名。").weak());
+            ui.label(RichText::new("在线检查需同一局域网；剪切板无法互 ping 时可配中转。直连不加密。").weak());
             ui.checkbox(&mut self.form.peer_check, "在线检查（睡眠 / 关机保护）");
             ui.add_enabled_ui(self.form.peer_check, |ui| {
                 ui.checkbox(&mut self.form.force_switch, "对面没响应时允许强制切换");

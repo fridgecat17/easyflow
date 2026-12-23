@@ -9,7 +9,7 @@
 
 # reverse_mouse_scroll = true   # 仅 macOS：反转鼠标滚轮（需辅助功能权限）
 
-# ---- 局域网（设置里也能改；两边都要开）----
+# ---- 在线检查 / 剪切板（设置里也能改；两边都要开）----
 # peer_check = true             # 在线检查（UDP 47653）
 # force_switch = true           # 对面没响应时仍可强制切（默认 true）
 # force_hold_ms = 0             # 强制切额外贴边毫秒

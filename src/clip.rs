@@ -1,7 +1,7 @@
 //! 本机剪切板历史 + 可选的局域网同步（文字 / 图片）。
 //!
 //! - 托盘运行期间始终记录本机复制（约 40 条，重启清空）；历史窗口走本机 [`API_PORT`]
-//! - 开启 `clipboard_sync` 后才监听 / 发送局域网同步（端口 [`PORT`]）
+//! - 开启 `clipboard_sync` 后才监听 / 发送局域网同步（端口 [`PORT`]）；可另配 SSH 中转
 
 use crate::clip_relay::RelayLink;
 use crate::peers;
