@@ -185,6 +185,20 @@ impl ClipHub {
                     stream.write_all(msg.as_bytes()).map_err(|e| e.to_string())?;
                 }
             }
+        } else if let Some(id) = cmd.strip_prefix("IMAGE ") {
+            // 预览放大：原图（或最长边限制后的预览图），格式同 THUMB
+            let id: u64 = id.trim().parse().map_err(|_| "IMAGE 需要数字 id".to_string())?;
+            match self.image_id(id) {
+                Ok((w, h, rgba)) => {
+                    let head = format!("OK {w} {h} {}\n", rgba.len());
+                    stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+                    stream.write_all(&rgba).map_err(|e| e.to_string())?;
+                }
+                Err(e) => {
+                    let msg = format!("ERR {e}\n");
+                    stream.write_all(msg.as_bytes()).map_err(|e| e.to_string())?;
+                }
+            }
         } else if let Some(id) = cmd.strip_prefix("TEXT ") {
             // 悬停看全文：OK <字节数>\n 再跟 UTF-8
             let id: u64 = id.trim().parse().map_err(|_| "TEXT 需要数字 id".to_string())?;
@@ -245,6 +259,16 @@ impl ClipHub {
         let e = h.entries.iter().find(|e| e.id == id).ok_or("找不到这条记录")?;
         match &e.payload {
             Payload::Image { width, height, rgba } => Ok(downscale_rgba(*width, *height, rgba, 120)),
+            Payload::Text(_) => Err("不是图片".into()),
+        }
+    }
+
+    /// 预览用图：尽量给原图；超长边超过 2048 时缩小，避免纹理过大
+    fn image_id(&self, id: u64) -> Result<(u32, u32, Vec<u8>), String> {
+        let h = self.history.lock().unwrap();
+        let e = h.entries.iter().find(|e| e.id == id).ok_or("找不到这条记录")?;
+        match &e.payload {
+            Payload::Image { width, height, rgba } => Ok(downscale_rgba(*width, *height, rgba, 2048)),
             Payload::Text(_) => Err("不是图片".into()),
         }
     }
@@ -412,6 +436,33 @@ pub fn api_thumb(id: u64) -> Result<(u32, u32, Vec<u8>), String> {
         let n: usize = parts.next().ok_or("缩略图头不完整")?.parse().map_err(|e| format!("{e}"))?;
         if n > MAX_BYTES || n != (w as usize).saturating_mul(h as usize).saturating_mul(4) {
             return Err("缩略图尺寸异常".into());
+        }
+        let mut rgba = vec![0u8; n];
+        reader.read_exact(&mut rgba).map_err(|e| e.to_string())?;
+        Ok((w, h, rgba))
+    } else {
+        Err(head.strip_prefix("ERR ").unwrap_or(head).to_string())
+    }
+}
+
+/// 拉取预览原图（最长边不超过 2048）：(宽, 高, RGBA)
+pub fn api_image(id: u64) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], API_PORT)), Duration::from_secs(5))
+        .map_err(|_| "无法连接剪切板历史".to_string())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
+    write!(stream, "IMAGE {id}\n").map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(stream);
+    let mut head = String::new();
+    reader.read_line(&mut head).map_err(|e| e.to_string())?;
+    let head = head.trim_end();
+    if let Some(rest) = head.strip_prefix("OK ") {
+        let mut parts = rest.split_whitespace();
+        let w: u32 = parts.next().ok_or("预览图头不完整")?.parse().map_err(|e| format!("{e}"))?;
+        let h: u32 = parts.next().ok_or("预览图头不完整")?.parse().map_err(|e| format!("{e}"))?;
+        let n: usize = parts.next().ok_or("预览图头不完整")?.parse().map_err(|e| format!("{e}"))?;
+        if n > MAX_BYTES || n != (w as usize).saturating_mul(h as usize).saturating_mul(4) {
+            return Err("预览图尺寸异常".into());
         }
         let mut rgba = vec![0u8; n];
         reader.read_exact(&mut rgba).map_err(|e| e.to_string())?;
