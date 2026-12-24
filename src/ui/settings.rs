@@ -1,7 +1,8 @@
 //! 设置页和首次向导。
 
-use super::host::open_history;
-use super::style::{EDGES, GREEN, RED};
+use super::history::HistoryPanel;
+use super::host::take_settings_tab;
+use super::style::{card, sidebar_frame, ACCENT, EDGES, GREEN, HOVER, MUTED, RED, TEXT};
 use super::Mode;
 use crate::clip;
 use crate::config::{self, Edge};
@@ -36,6 +37,7 @@ enum Screen {
 enum SettingsTab {
     General,
     Lan,
+    History,
 }
 
 struct Form {
@@ -77,6 +79,7 @@ pub(super) struct App {
     settings_tab: SettingsTab,
     /// 托盘是否暂停；None = 还没问到
     paused: Option<bool>,
+    history: HistoryPanel,
 }
 
 fn load_form() -> (Form, Option<String>) {
@@ -161,10 +164,25 @@ impl App {
             relay: None,
             settings_tab: SettingsTab::General,
             paused: None,
+            history: HistoryPanel::new(),
         };
+        app.apply_tab_request();
         app.poll_peers(true);
         app.poll_pause();
         app
+    }
+
+    fn apply_tab_request(&mut self) {
+        let Some(tab) = take_settings_tab() else { return };
+        self.settings_tab = match tab.as_str() {
+            "lan" => SettingsTab::Lan,
+            "history" => SettingsTab::History,
+            _ => SettingsTab::General,
+        };
+        if self.settings_tab != SettingsTab::History {
+            self.history.close_preview();
+        }
+        self.screen = Screen::Settings;
     }
 
     /// 刷新同组设备列表；查找结束后把地址写入配置
@@ -254,7 +272,6 @@ impl App {
 
     /// 在线状态统一放在局域网页底部：中继连接 + 各通道是否在线
     fn ui_online_status(&self, ui: &mut egui::Ui) {
-        ui.add_space(8.0);
         ui.label(RichText::new("在线状态").strong());
         self.relay_status_line(ui);
 
@@ -519,38 +536,82 @@ impl App {
         }
     }
 
-    fn ui_settings(&mut self, ui: &mut egui::Ui) {
-        ui.heading("easyflow 设置");
-        ui.add_space(2.0);
-
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.settings_tab, SettingsTab::General, "通用");
-            ui.selectable_value(&mut self.settings_tab, SettingsTab::Lan, "局域网");
+    fn ui_settings_nav(&mut self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("easyflow").size(18.0).strong().color(TEXT));
         });
-        ui.separator();
+        ui.add_space(16.0);
 
-        match self.settings_tab {
-            SettingsTab::General => self.ui_settings_general(ui),
-            SettingsTab::Lan => self.ui_settings_lan(ui),
+        if nav_item(ui, self.settings_tab == SettingsTab::General, "通用") {
+            self.settings_tab = SettingsTab::General;
+            self.history.close_preview();
         }
+        if nav_item(ui, self.settings_tab == SettingsTab::Lan, "局域网") {
+            self.settings_tab = SettingsTab::Lan;
+            self.history.close_preview();
+        }
+        if nav_item(ui, self.settings_tab == SettingsTab::History, "剪切板") {
+            self.settings_tab = SettingsTab::History;
+        }
+
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+            ui.add_space(4.0);
+            match self.paused {
+                Some(true) => {
+                    ui.label(RichText::new("已暂停").color(Color32::from_rgb(180, 140, 40)));
+                }
+                Some(false) => {
+                    ui.label(RichText::new("运行中").color(GREEN));
+                }
+                None => {
+                    ui.label(RichText::new("状态未知").color(MUTED));
+                }
+            }
+            ui.separator();
+        });
+    }
+
+    fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        let title = match self.settings_tab {
+            SettingsTab::General => "通用",
+            SettingsTab::Lan => "局域网",
+            SettingsTab::History => "剪切板",
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).size(22.0).strong().color(TEXT));
+        });
+        ui.add_space(10.0);
+
+        let preview = self.settings_tab == SettingsTab::History && self.history.showing_preview();
+        let footer_h = if preview { 0.0 } else { 56.0 };
+        let body_h = (ui.available_height() - footer_h).max(80.0);
+        ui.allocate_ui(egui::vec2(ui.available_width(), body_h), |ui| {
+            if self.settings_tab == SettingsTab::History {
+                self.history.show(ui);
+            } else {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    match self.settings_tab {
+                        SettingsTab::General => self.ui_settings_general(ui),
+                        SettingsTab::Lan => self.ui_settings_lan(ui),
+                        SettingsTab::History => {}
+                    }
+                });
+            }
+        });
         ui.ctx().request_repaint_after(Duration::from_millis(500));
 
-        ui.add_space(4.0);
+        if preview {
+            return;
+        }
+
+        ui.add_space(8.0);
         self.status_line(ui);
         ui.horizontal(|ui| {
-            if ui.button("保存").clicked() {
+            if self.settings_tab != SettingsTab::History && ui.button("保存").clicked() {
                 self.status = Some(match self.save_settings() {
                     Ok(()) => (false, "已保存。".into()),
                     Err(e) => (true, e),
                 });
-            }
-            if ui.button("剪切板历史…").clicked() {
-                if let Err(e) = open_history() {
-                    self.status = Some((true, e));
-                }
-            }
-            if ui.button("关闭").clicked() {
-                Self::close(ui.ctx());
             }
             if ui.button("打开配置文件").clicked() {
                 if let Err(e) = open_config_file() {
@@ -561,121 +622,162 @@ impl App {
     }
 
     fn ui_settings_general(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("运行状态").strong());
-        match self.paused {
-            Some(true) => {
-                ui.label(RichText::new("已暂停，贴边不会切换。").color(Color32::from_rgb(180, 140, 40)));
-            }
-            Some(false) => {
-                ui.label(RichText::new("运行中，贴边会切换。").color(GREEN));
-            }
-            None => {
-                ui.label(RichText::new("状态未知（需托盘 / 菜单栏在运行）").weak());
-            }
-        }
-        ui.horizontal(|ui| {
-            let can = self.paused.is_some();
-            let paused = self.paused.unwrap_or(false);
-            if ui.add_enabled(can, egui::Button::new(if paused { "继续" } else { "暂停" })).clicked() {
-                match clip::api_set_paused(!paused) {
-                    Ok(()) => {
-                        self.paused = Some(!paused);
-                        self.status = Some((
-                            false,
-                            if paused { "已继续。".into() } else { "已暂停。".into() },
-                        ));
-                    }
-                    Err(e) => self.status = Some((true, e)),
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("运行状态").strong());
+            match self.paused {
+                Some(true) => {
+                    ui.label(RichText::new("已暂停，贴边不会切换。").color(Color32::from_rgb(180, 140, 40)));
+                }
+                Some(false) => {
+                    ui.label(RichText::new("运行中，贴边会切换。").color(GREEN));
+                }
+                None => {
+                    ui.label(RichText::new("状态未知（需托盘 / 菜单栏在运行）").weak());
                 }
             }
-        });
-        ui.add_space(8.0);
-        ui.label(RichText::new("屏幕边缘").strong());
-        match config::load(None) {
-            Ok(c) => {
-                if let Some(me) = c.self_channel {
-                    ui.label(format!("这台电脑 = 通道 {me}"));
-                }
-                for (edge, ch) in &c.edges {
-                    let name = EDGES.iter().find(|(e, _)| e == edge).map_or("", |(_, n)| *n);
-                    ui.label(format!("光标推到屏幕{name} → 切换到通道 {ch}"));
-                }
-            }
-            Err(e) => {
-                ui.label(RichText::new(e).color(RED));
-            }
-        }
-        if ui.button("修改边缘…").clicked() {
-            self.status = None;
-            self.start_scan(ui.ctx());
-        }
-        ui.add_space(8.0);
-        ui.checkbox(&mut self.form.autostart, "开机自动运行");
-        #[cfg(target_os = "macos")]
-        ui.checkbox(&mut self.form.reverse, "反转鼠标滚轮（需辅助功能权限）");
-    }
-
-    fn ui_settings_lan(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("在线检查需同一局域网；剪切板无法互 ping 时可配中转。直连不加密。").weak());
-        ui.checkbox(&mut self.form.peer_check, "在线检查（睡眠 / 关机保护）");
-        ui.add_enabled_ui(self.form.peer_check, |ui| {
-            ui.checkbox(&mut self.form.force_switch, "对面没响应时允许强制切换");
-        });
-        ui.checkbox(&mut self.form.clipboard_sync, "同步剪切板");
-        ui.add_enabled_ui(self.form.peer_check || self.form.clipboard_sync, |ui| {
-            ui.label("分组名");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.form.group)
-                    .hint_text("同组才互通")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.add_space(4.0);
-            ui.label(RichText::new("同组设备（查找时广播，平时只往已找到的地址发）").weak());
             ui.horizontal(|ui| {
-                ui.label("查找");
-                ui.add(
-                    egui::DragValue::new(&mut self.discover_secs)
-                        .range(5..=120)
-                        .suffix(" 秒")
-                        .speed(1),
-                );
-                let can = !self.discovering;
-                if ui.add_enabled(can, egui::Button::new("查找设备")).clicked() {
-                    // 先保存分组，对面要用同一个才能被收到
-                    let _ = config::set_peer_options(
-                        &self.form.group,
-                        &peers::api_hosts_to_save().unwrap_or_default(),
-                    );
-                    match peers::api_discover(self.discover_secs as u64) {
+                let can = self.paused.is_some();
+                let paused = self.paused.unwrap_or(false);
+                if ui.add_enabled(can, egui::Button::new(if paused { "继续" } else { "暂停" })).clicked() {
+                    match clip::api_set_paused(!paused) {
                         Ok(()) => {
-                            self.was_discovering = true;
-                            self.discovering = true;
-                            self.discover_left = self.discover_secs as u64;
-                            self.status = Some((false, format!("正在查找，约 {} 秒…", self.discover_secs)));
-                        }
-                        Err(e) => self.status = Some((true, e)),
-                    }
-                }
-                if ui.button("清除").clicked() {
-                    match peers::api_clear() {
-                        Ok(()) => {
-                            let _ = config::set_peer_options(&self.form.group, &[]);
-                            self.peer_list.clear();
-                            self.status = Some((false, "已清除已保存的设备。".into()));
+                            self.paused = Some(!paused);
+                            self.status = Some((
+                                false,
+                                if paused { "已继续。".into() } else { "已暂停。".into() },
+                            ));
                         }
                         Err(e) => self.status = Some((true, e)),
                     }
                 }
             });
-            if self.discovering {
-                ui.label(RichText::new(format!("查找中… 还剩约 {} 秒", self.discover_left.max(1))).color(GREEN));
-                ui.ctx().request_repaint_after(Duration::from_millis(400));
+        });
+        ui.add_space(10.0);
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("屏幕边缘").strong());
+            match config::load(None) {
+                Ok(c) => {
+                    if let Some(me) = c.self_channel {
+                        ui.label(format!("这台电脑 = 通道 {me}"));
+                    }
+                    for (edge, ch) in &c.edges {
+                        let name = EDGES.iter().find(|(e, _)| e == edge).map_or("", |(_, n)| *n);
+                        ui.label(format!("光标推到屏幕{name} → 切换到通道 {ch}"));
+                    }
+                }
+                Err(e) => {
+                    ui.label(RichText::new(e).color(RED));
+                }
+            }
+            if ui.button("修改边缘…").clicked() {
+                self.status = None;
+                self.start_scan(ui.ctx());
             }
         });
+        ui.add_space(10.0);
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.checkbox(&mut self.form.autostart, "开机自动运行");
+            #[cfg(target_os = "macos")]
+            ui.checkbox(&mut self.form.reverse, "反转鼠标滚轮（需辅助功能权限）");
+        });
+    }
+
+    fn ui_settings_lan(&mut self, ui: &mut egui::Ui) {
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("在线检查需同一局域网；剪切板无法互 ping 时可配中转。直连不加密。").weak());
+            ui.checkbox(&mut self.form.peer_check, "在线检查（睡眠 / 关机保护）");
+            ui.add_enabled_ui(self.form.peer_check, |ui| {
+                ui.checkbox(&mut self.form.force_switch, "对面没响应时允许强制切换");
+            });
+            ui.checkbox(&mut self.form.clipboard_sync, "同步剪切板");
+            ui.add_enabled_ui(self.form.peer_check || self.form.clipboard_sync, |ui| {
+                ui.label("分组名");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.form.group)
+                        .hint_text("同组才互通")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(4.0);
+                ui.label(RichText::new("同组设备（查找时广播，平时只往已找到的地址发）").weak());
+                ui.horizontal(|ui| {
+                    ui.set_min_height(ui.spacing().interact_size.y);
+                    ui.label("查找");
+                    ui.add(
+                        egui::DragValue::new(&mut self.discover_secs)
+                            .range(5..=120)
+                            .suffix(" 秒")
+                            .speed(1),
+                    );
+                    let can = !self.discovering;
+                    if ui.add_enabled(can, egui::Button::new("查找设备")).clicked() {
+                        // 先保存分组，对面要用同一个才能被收到
+                        let _ = config::set_peer_options(
+                            &self.form.group,
+                            &peers::api_hosts_to_save().unwrap_or_default(),
+                        );
+                        match peers::api_discover(self.discover_secs as u64) {
+                            Ok(()) => {
+                                self.was_discovering = true;
+                                self.discovering = true;
+                                self.discover_left = self.discover_secs as u64;
+                                self.status = Some((false, format!("正在查找，约 {} 秒…", self.discover_secs)));
+                            }
+                            Err(e) => self.status = Some((true, e)),
+                        }
+                    }
+                    if ui.button("清除").clicked() {
+                        match peers::api_clear() {
+                            Ok(()) => {
+                                let _ = config::set_peer_options(&self.form.group, &[]);
+                                self.peer_list.clear();
+                                self.status = Some((false, "已清除已保存的设备。".into()));
+                            }
+                            Err(e) => self.status = Some((true, e)),
+                        }
+                    }
+                });
+                if self.discovering {
+                    ui.label(RichText::new(format!("查找中… 还剩约 {} 秒", self.discover_left.max(1))).color(GREEN));
+                    ui.ctx().request_repaint_after(Duration::from_millis(400));
+                }
+            });
+        });
         if self.form.peer_check || self.form.clipboard_sync {
-            self.ui_online_status(ui);
+            ui.add_space(10.0);
+            card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.ui_online_status(ui);
+            });
         }
     }
+}
+
+fn nav_item(ui: &mut egui::Ui, selected: bool, label: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+    let fill = if selected {
+        ACCENT
+    } else if resp.hovered() {
+        HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, 8.0, fill);
+    ui.painter().text(
+        rect.left_center() + egui::vec2(14.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(15.0),
+        if selected { Color32::WHITE } else { TEXT },
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.add_space(4.0);
+    resp.clicked()
 }
 
 impl eframe::App for App {
@@ -684,6 +786,23 @@ impl eframe::App for App {
             self.start_scan(ui.ctx());
         }
         self.poll_scan();
+        if self.mode != Mode::Setup {
+            self.apply_tab_request();
+        }
+
+        if matches!(self.screen, Screen::Settings) {
+            self.poll_peers(false);
+            egui::Panel::left("settings-nav")
+                .exact_size(176.0)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(sidebar_frame())
+                .show(ui, |ui| self.ui_settings_nav(ui));
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(super::style::BG).inner_margin(egui::Margin::symmetric(18, 16)))
+                .show(ui, |ui| self.ui_settings(ui));
+            return;
+        }
 
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -693,10 +812,7 @@ impl eframe::App for App {
                     Screen::NotFound(msg) => self.ui_not_found(ui, &msg),
                     Screen::Assign => self.ui_assign(ui),
                     Screen::Done => self.ui_done(ui),
-                    Screen::Settings => {
-                        self.poll_peers(false);
-                        self.ui_settings(ui);
-                    }
+                    Screen::Settings => {}
                 }
             });
         });

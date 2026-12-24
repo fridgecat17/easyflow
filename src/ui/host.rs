@@ -1,8 +1,9 @@
-//! 托盘 / 菜单栏这一侧：拉起设置、向导、历史窗口，并保证同类面板只开一个。
+//! 托盘 / 菜单栏这一侧：拉起设置 / 向导窗口，并保证同类面板只开一个。
+//! 剪切板历史是设置窗口里的一个 tab；菜单打开历史时写入跳转请求，已开着的窗口也会切过去。
 
 use crate::config;
 use std::cell::RefCell;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::Mutex;
@@ -11,7 +12,28 @@ use std::sync::Mutex;
 
 thread_local! {
     static SETTINGS_CHILD: RefCell<Option<Child>> = const { RefCell::new(None) };
-    static HISTORY_CHILD: RefCell<Option<Child>> = const { RefCell::new(None) };
+}
+
+fn tab_request_path() -> PathBuf {
+    std::env::temp_dir().join("easyflow-ui-tab")
+}
+
+/// 请求设置窗口切到某个 tab：`general` / `lan` / `history`
+pub fn request_settings_tab(tab: &str) {
+    let _ = fs::write(tab_request_path(), tab);
+}
+
+/// 取出并清除跳转请求。设置窗口启动时和运行中都会读。
+pub fn take_settings_tab() -> Option<String> {
+    let path = tab_request_path();
+    let tab = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    let tab = tab.trim().to_string();
+    if tab.is_empty() {
+        None
+    } else {
+        Some(tab)
+    }
 }
 
 /// 面板进程自己持有的单实例锁（进程退出时自动释放）
@@ -110,7 +132,6 @@ fn ensure_child(
 ) -> Result<(), String> {
     let kind = match arg {
         "ui-settings" => "settings",
-        "ui-history" => "history",
         "ui-setup" => "setup",
         other => other,
     };
@@ -135,17 +156,18 @@ fn ensure_child(
     })
 }
 
-pub(super) const SETTINGS_TITLE: &str = "easyflow 设置";
-pub(super) const HISTORY_TITLE: &str = "easyflow 剪切板历史";
+pub(super) const SETTINGS_TITLE: &str = "easyflow";
 
 /// 打开设置窗口；已打开则提到前台
 pub fn open_settings() -> Result<(), String> {
+    request_settings_tab("general");
     ensure_child(&SETTINGS_CHILD, "ui-settings", SETTINGS_TITLE)
 }
 
-/// 打开剪切板历史；已打开则提到前台
+/// 打开设置窗口并切到剪切板历史 tab；窗口已开着也会跳过去
 pub fn open_history() -> Result<(), String> {
-    ensure_child(&HISTORY_CHILD, "ui-history", HISTORY_TITLE)
+    request_settings_tab("history");
+    ensure_child(&SETTINGS_CHILD, "ui-settings", SETTINGS_TITLE)
 }
 
 #[cfg(windows)]
