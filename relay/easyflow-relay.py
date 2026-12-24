@@ -16,6 +16,7 @@ PORT = int(os.environ.get("EASYFLOW_RELAY_PORT", "47657"))
 TOKEN_PATH = Path(os.environ.get("EASYFLOW_RELAY_TOKEN", Path(__file__).with_name("token")))
 MAGIC = "EASYRELAY1"
 MAX_FRAME = 8 * 1024 * 1024 + 64
+READ_TIMEOUT = 180
 KIND_CLIP = 1
 KIND_PING = 2
 KIND_PRESENCE = 3
@@ -127,38 +128,51 @@ class Handler(socketserver.BaseRequestHandler):
             group = read_line(sock, 128)
             channel = read_line(sock, 16)
             if magic != MAGIC or not hmac.compare_digest(token, TOKEN):
+                print("reject auth", flush=True)
                 sock.sendall(b"ERR auth\n")
                 return
             if not group or len(group) > 64:
+                print("reject group", flush=True)
                 sock.sendall(b"ERR group\n")
                 return
             sock.sendall(b"OK\n")
-            sock.settimeout(120)
+            sock.settimeout(READ_TIMEOUT)
             client = Client(sock, group, channel or "?")
             join_room(client)
+            print(f"connect group={client.group} ch={client.channel}", flush=True)
             broadcast_presence(group)
             while True:
                 hdr = read_exact(sock, 5)
                 kind, n = struct.unpack("!BI", hdr)
                 if n > MAX_FRAME:
+                    print(f"drop oversized frame group={client.group} ch={client.channel} len={n}", flush=True)
                     break
                 payload = read_exact(sock, n) if n else b""
                 if kind == KIND_PING:
                     client.send_frame(KIND_PING, b"")
                     continue
                 if kind != KIND_CLIP:
+                    print(f"drop unknown kind group={client.group} ch={client.channel} kind={kind}", flush=True)
                     break
                 for peer in peers_of(client):
                     try:
                         peer.send_frame(KIND_CLIP, payload)
                     except OSError:
                         pass
-        except (OSError, ValueError, ConnectionError, UnicodeError):
-            pass
+        except TimeoutError:
+            tag = f"group={client.group} ch={client.channel}" if client else "handshake"
+            print(f"timeout {tag}", flush=True)
+        except ConnectionError as e:
+            tag = f"group={client.group} ch={client.channel}" if client else "handshake"
+            print(f"closed {tag}: {e}", flush=True)
+        except (OSError, ValueError, UnicodeError) as e:
+            tag = f"group={client.group} ch={client.channel}" if client else "handshake"
+            print(f"error {tag}: {e}", flush=True)
         finally:
             if client is not None:
                 leave_room(client)
                 broadcast_presence(client.group)
+                print(f"disconnect group={client.group} ch={client.channel}", flush=True)
             try:
                 sock.close()
             except OSError:

@@ -16,14 +16,21 @@ struct ImagePreview {
     pan: egui::Vec2,
 }
 
+struct TextPreview {
+    id: u64,
+    text: String,
+}
+
 pub(super) struct HistoryPanel {
     items: Vec<clip::HistItem>,
     /// 图片缩略图纹理，按历史 id 缓存
     thumbs: HashMap<u64, TextureHandle>,
-    /// 悬停全文缓存
+    /// 悬停摘要缓存
     tips: HashMap<u64, String>,
     /// 点击缩略图后的大图预览
     preview: Option<ImagePreview>,
+    /// 点击文字条目后的全文预览
+    text_preview: Option<TextPreview>,
     error: Option<String>,
     status: Option<(bool, String)>,
     last_fetch: Instant,
@@ -36,6 +43,7 @@ impl HistoryPanel {
             thumbs: HashMap::new(),
             tips: HashMap::new(),
             preview: None,
+            text_preview: None,
             error: None,
             status: None,
             last_fetch: Instant::now() - Duration::from_secs(60),
@@ -45,11 +53,12 @@ impl HistoryPanel {
     }
 
     pub(super) fn showing_preview(&self) -> bool {
-        self.preview.is_some()
+        self.preview.is_some() || self.text_preview.is_some()
     }
 
     pub(super) fn close_preview(&mut self) {
         self.preview = None;
+        self.text_preview = None;
         self.status = None;
     }
 
@@ -64,12 +73,16 @@ impl HistoryPanel {
                 if self.preview.as_ref().is_some_and(|p| !keep.contains(&p.id)) {
                     self.preview = None;
                 }
+                if self.text_preview.as_ref().is_some_and(|p| !keep.contains(&p.id)) {
+                    self.text_preview = None;
+                }
             }
             Err(e) => {
                 self.items.clear();
                 self.thumbs.clear();
                 self.tips.clear();
                 self.preview = None;
+                self.text_preview = None;
                 self.error = Some(e);
             }
         }
@@ -95,19 +108,19 @@ impl HistoryPanel {
         }
     }
 
+    fn open_text_preview(&mut self, id: u64, fallback: &str) {
+        let text = clip::api_text(id).unwrap_or_else(|_| fallback.to_string());
+        self.text_preview = Some(TextPreview { id, text });
+        self.preview = None;
+        self.status = None;
+    }
+
     fn tip_for(&mut self, id: u64, fallback: &str) -> String {
         if let Some(t) = self.tips.get(&id) {
             return t.clone();
         }
         let t = clip::api_text(id).unwrap_or_else(|_| fallback.to_string());
-        // 过长时 tooltip 仍可读，截一段并标明还有更多
-        let tip = if t.chars().count() > 4000 {
-            let mut s: String = t.chars().take(4000).collect();
-            s.push_str("\n…");
-            s
-        } else {
-            t
-        };
+        let tip = truncate_tooltip(&t);
         self.tips.insert(id, tip.clone());
         tip
     }
@@ -135,10 +148,15 @@ impl HistoryPanel {
 
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.preview = None;
+            self.text_preview = None;
         }
 
         if self.preview.is_some() {
             self.show_preview(ui);
+            return;
+        }
+        if self.text_preview.is_some() {
+            self.show_text_preview(ui);
             return;
         }
 
@@ -166,6 +184,7 @@ impl HistoryPanel {
 
         let mut paste_id = None;
         let mut preview_id = None;
+        let mut text_preview_id: Option<(u64, String)> = None;
         let items = self.items.clone();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for it in &items {
@@ -212,16 +231,27 @@ impl HistoryPanel {
                                     } else {
                                         it.preview.clone()
                                     };
+                                    let is_image = it.kind == "图片";
                                     let resp = ui.add(
                                         egui::Label::new(RichText::new(&title).strong())
                                             .truncate()
-                                            .sense(egui::Sense::hover()),
+                                            .sense(if is_image {
+                                                egui::Sense::hover()
+                                            } else {
+                                                egui::Sense::click()
+                                            }),
                                     );
+                                    if !is_image && resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if !is_image && resp.clicked() {
+                                        text_preview_id = Some((it.id, title.clone()));
+                                    }
                                     if resp.hovered() {
                                         let tip = self.tip_for(it.id, &title);
                                         resp.show_tooltip_ui(|ui| {
                                             ui.set_max_width(420.0);
-                                            ui.label(tip);
+                                            ui.add(egui::Label::new(tip).wrap());
                                         });
                                     }
                                     ui.label(
@@ -248,6 +278,9 @@ impl HistoryPanel {
         });
         if let Some(id) = preview_id {
             self.open_preview(ui.ctx(), id);
+        }
+        if let Some((id, fallback)) = text_preview_id {
+            self.open_text_preview(id, &fallback);
         }
         if let Some(id) = paste_id {
             self.status = Some(match clip::api_paste(id) {
@@ -337,4 +370,84 @@ impl HistoryPanel {
             self.status = None;
         }
     }
+    fn show_text_preview(&mut self, ui: &mut egui::Ui) {
+        let mut paste = false;
+        let mut close = false;
+        let id = self.text_preview.as_ref().map(|p| p.id).unwrap_or(0);
+        let char_count = self
+            .text_preview
+            .as_ref()
+            .map(|p| p.text.chars().count())
+            .unwrap_or(0);
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("全文预览").strong());
+            ui.label(RichText::new(format!("{char_count} 字符")).weak());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("返回").clicked() {
+                    close = true;
+                }
+                if ui.button("复制").clicked() {
+                    paste = true;
+                }
+            });
+        });
+        ui.label(RichText::new("可滚动查看并选中全部内容；Esc 或「返回」回到列表。").weak());
+        if let Some((is_err, text)) = &self.status {
+            ui.label(RichText::new(text).color(if *is_err { RED } else { GREEN }));
+        }
+        ui.add_space(4.0);
+
+        let Some(preview) = self.text_preview.as_ref() else { return };
+        card()
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(&preview.text).wrap().selectable(true));
+                    });
+            });
+
+        if paste && id != 0 {
+            self.status = Some(match clip::api_paste(id) {
+                Ok(()) => (false, "已复制。".into()),
+                Err(e) => (true, e),
+            });
+        }
+        if close {
+            self.text_preview = None;
+            self.status = None;
+        }
+    }
+}
+
+/// 悬停 tooltip 限制行数和字数，避免撑出窗口导致鼠标下方反复闪烁；完整内容点击条目查看。
+fn truncate_tooltip(text: &str) -> String {
+    const MAX_LINES: usize = 12;
+    const MAX_CHARS: usize = 600;
+    let mut lines = Vec::new();
+    let mut chars = 0;
+    let mut truncated = false;
+    for (i, line) in text.lines().enumerate() {
+        if i >= MAX_LINES {
+            truncated = true;
+            break;
+        }
+        let line_chars = line.chars().count();
+        if chars + line_chars > MAX_CHARS {
+            let remain = MAX_CHARS.saturating_sub(chars);
+            let s: String = line.chars().take(remain).collect();
+            lines.push(s);
+            truncated = true;
+            break;
+        }
+        lines.push(line.to_string());
+        chars += line_chars + 1;
+    }
+    let mut out = lines.join("\n");
+    if truncated {
+        out.push_str("\n…（点击条目查看全部）");
+    }
+    out
 }

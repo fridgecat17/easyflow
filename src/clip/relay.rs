@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ const KIND_CLIP: u8 = 1;
 const KIND_PING: u8 = 2;
 const KIND_PRESENCE: u8 = 3;
 const MAX_FRAME: usize = 8 * 1024 * 1024 + 64;
+const PING_INTERVAL: Duration = Duration::from_secs(30);
 
 pub struct RelayLink {
     stop: AtomicBool,
@@ -121,24 +122,43 @@ impl RelayLink {
         self.channels.lock().unwrap().clear();
 
         let mut reader = reader;
-        let result = loop {
-            if self.stop.load(Ordering::Relaxed) {
-                break Ok(());
-            }
-            match read_frame(&mut reader) {
-                Ok((KIND_PING, _)) => {
-                    if let Some(s) = self.stream.lock().unwrap().as_mut() {
-                        let _ = write_frame(s, KIND_PING, b"");
+        let result = thread::scope(|s| {
+            let (stop_tx, stop_rx) = mpsc::channel::<()>();
+            s.spawn(move || loop {
+                match stop_rx.recv_timeout(PING_INTERVAL) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if self.stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let res = match self.stream.lock().unwrap().as_mut() {
+                            Some(stream) => write_frame(stream, KIND_PING, b""),
+                            None => break,
+                        };
+                        if res.is_err() {
+                            self.mark_down();
+                            break;
+                        }
                     }
                 }
-                Ok((KIND_CLIP, payload)) => on_clip(payload),
-                Ok((KIND_PRESENCE, payload)) => {
-                    *self.channels.lock().unwrap() = parse_presence(&payload);
+            });
+            let r = loop {
+                if self.stop.load(Ordering::Relaxed) {
+                    break Ok(());
                 }
-                Ok(_) => break Err("未知中转帧".into()),
-                Err(e) => break Err(e),
-            }
-        };
+                match read_frame(&mut reader) {
+                    Ok((KIND_PING, _)) => {}
+                    Ok((KIND_CLIP, payload)) => on_clip(payload),
+                    Ok((KIND_PRESENCE, payload)) => {
+                        *self.channels.lock().unwrap() = parse_presence(&payload);
+                    }
+                    Ok(_) => break Err("未知中转帧".into()),
+                    Err(e) => break Err(e),
+                }
+            };
+            drop(stop_tx);
+            r
+        });
         self.mark_down();
         result
     }
