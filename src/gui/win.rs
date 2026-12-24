@@ -1,4 +1,4 @@
-//! Windows 托盘图标。设置 / 向导窗口在 ui.rs（egui），作为子进程打开。
+//! Windows 托盘图标。设置 / 向导窗口在 ui 模块（egui），作为子进程打开。
 //! 这里直接调用 Win32，不引入任何依赖。
 
 use crate::config;

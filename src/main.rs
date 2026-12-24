@@ -4,19 +4,12 @@
 
 #[cfg(any(windows, target_os = "macos"))]
 mod clip;
-#[cfg(any(windows, target_os = "macos"))]
-mod clip_relay;
 mod config;
-#[cfg(windows)]
-mod gui;
-#[cfg(target_os = "macos")]
-#[path = "gui_mac.rs"]
+#[cfg(any(windows, target_os = "macos"))]
 mod gui;
 mod hidpp;
 mod peers;
 mod platform;
-#[cfg(target_os = "macos")]
-mod scroll_mac;
 #[cfg(any(windows, target_os = "macos"))]
 mod ui;
 mod watch;

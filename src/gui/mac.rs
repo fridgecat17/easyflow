@@ -1,10 +1,11 @@
-//! macOS 菜单栏图标。设置 / 向导窗口在 ui.rs（egui），作为子进程打开。
+//! macOS 菜单栏图标。设置 / 向导窗口在 ui 模块（egui），作为子进程打开。
 //! 这里通过 Objective-C 运行时直接调用 AppKit，不引入任何依赖。
-//! 功能与 Windows 版（gui.rs）一致。
+//! 功能与 Windows 版（win.rs）一致。
 
 use crate::config;
 use crate::watch::Watcher;
-use crate::{platform, scroll_mac as scroll, ui};
+use crate::platform::scroll;
+use crate::{platform, ui};
 use hidapi::HidApi;
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void, CStr, CString};

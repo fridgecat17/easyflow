@@ -3,11 +3,19 @@
 //! - 托盘运行期间始终记录本机复制（约 40 条，重启清空）；历史窗口走本机 [`API_PORT`]
 //! - 开启 `clipboard_sync` 后才监听 / 发送局域网同步（端口 [`PORT`]）；可另配 SSH 中转
 
-use crate::clip_relay::RelayLink;
+mod api;
+mod local;
+mod proto;
+mod relay;
+
+pub use api::{api_image, api_list, api_paste, api_relay, api_text, api_thumb, HistItem, RelayStatus};
+
+use relay::RelayLink;
 use crate::peers;
-use arboard::{Clipboard, ImageData};
+use local::{downscale_rgba, fingerprint, preview_text, read_local, write_local};
+use proto::{decode, encode, recv_packet, send_payload, send_payload_timeout};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,14 +26,14 @@ pub const PORT: u16 = 47654;
 /// 历史窗口本机 API（只绑 127.0.0.1）
 pub const API_PORT: u16 = 47655;
 
-const MAGIC: &[u8; 9] = b"EASYCLIP2";
+pub(super) const MAGIC: &[u8; 9] = b"EASYCLIP2";
 /// 旧版协议（无通道号）；接收时仍识别，避免一边升级后同步全断
-const MAGIC_V1: &[u8; 9] = b"EASYCLIP1";
-const KIND_TEXT: u8 = 1;
-const KIND_IMAGE: u8 = 2;
-const MAX_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAGIC_V1: &[u8; 9] = b"EASYCLIP1";
+pub(super) const KIND_TEXT: u8 = 1;
+pub(super) const KIND_IMAGE: u8 = 2;
+pub(super) const MAX_BYTES: usize = 8 * 1024 * 1024;
 const HIST_MAX: usize = 40;
-const IO_TIMEOUT: Duration = Duration::from_secs(8);
+pub(super) const IO_TIMEOUT: Duration = Duration::from_secs(8);
 const POLL: Duration = Duration::from_secs(1);
 
 pub struct ClipHub {
@@ -59,9 +67,13 @@ struct Entry {
 }
 
 #[derive(Clone)]
-enum Payload {
+pub(super) enum Payload {
     Text(String),
-    Image { width: u32, height: u32, rgba: Vec<u8> },
+    Image {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
 }
 
 impl ClipHub {
@@ -450,404 +462,6 @@ pub fn push_to(ip: IpAddr, group: &str, from_ch: u8) {
         Ok(None) => {}
         Err(e) => eprintln!("读取本机剪切板失败: {e}"),
     }
-}
-
-// ---- 历史窗口客户端（子进程）----
-
-#[derive(Clone)]
-pub struct HistItem {
-    pub id: u64,
-    pub source: String,
-    pub kind: String,
-    pub preview: String,
-}
-
-/// 设置窗口用来显示中继是否连上、对面通道是否在房间里
-#[derive(Clone, Debug, Default)]
-pub struct RelayStatus {
-    pub configured: bool,
-    pub connected: bool,
-    pub self_ch: u8,
-    pub channels: Vec<u8>,
-}
-
-/// 向托盘进程要中继状态。
-pub fn api_relay() -> Result<RelayStatus, String> {
-    let mut stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], API_PORT)), Duration::from_secs(1))
-        .map_err(|_| "连不上剪切板服务（请确认托盘 / 菜单栏在运行）".to_string())?;
-    stream.write_all(b"RELAY\n").map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new(stream);
-    let mut head = String::new();
-    reader.read_line(&mut head).map_err(|e| e.to_string())?;
-    let head = head.trim_end();
-    if head != "OK" {
-        return Err(head.strip_prefix("ERR ").unwrap_or(head).to_string());
-    }
-    let mut st = RelayStatus::default();
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        let line = line.trim_end();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(v) = line.strip_prefix("configured ") {
-            st.configured = v.trim() == "1";
-        } else if let Some(v) = line.strip_prefix("connected ") {
-            st.connected = v.trim() == "1";
-        } else if let Some(v) = line.strip_prefix("self ") {
-            st.self_ch = v.trim().parse().unwrap_or(0);
-        } else if let Some(v) = line.strip_prefix("channels") {
-            for part in v.trim().split(',') {
-                if let Ok(n) = part.trim().parse::<u8>() {
-                    if n != 0 && !st.channels.contains(&n) {
-                        st.channels.push(n);
-                    }
-                }
-            }
-        }
-    }
-    Ok(st)
-}
-
-/// 向正在运行的托盘进程要历史列表
-pub fn api_list() -> Result<Vec<HistItem>, String> {
-    let mut stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], API_PORT)), Duration::from_secs(1))
-        .map_err(|_| "连不上历史服务（请确认托盘 / 菜单栏在运行）".to_string())?;
-    stream.write_all(b"LIST\n").map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new(stream);
-    let mut head = String::new();
-    reader.read_line(&mut head).map_err(|e| e.to_string())?;
-    let head = head.trim_end();
-    let n: usize = head
-        .strip_prefix("OK ")
-        .ok_or_else(|| format!("历史服务异常：{head}"))?
-        .parse()
-        .map_err(|e| format!("{e}"))?;
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        let mut line = String::new();
-        reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        let parts: Vec<&str> = line.trim_end().splitn(4, '\t').collect();
-        if parts.len() != 4 {
-            continue;
-        }
-        out.push(HistItem {
-            id: parts[0].parse().unwrap_or(0),
-            source: parts[1].to_string(),
-            kind: parts[2].to_string(),
-            preview: parts[3].to_string(),
-        });
-    }
-    Ok(out)
-}
-
-pub fn api_paste(id: u64) -> Result<(), String> {
-    let mut stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], API_PORT)), Duration::from_secs(1))
-        .map_err(|_| "无法连接剪切板历史".to_string())?;
-    write!(stream, "PASTE {id}\n").map_err(|e| e.to_string())?;
-    let mut resp = String::new();
-    BufReader::new(stream).read_line(&mut resp).map_err(|e| e.to_string())?;
-    let resp = resp.trim_end();
-    if resp == "OK" {
-        Ok(())
-    } else {
-        Err(resp.strip_prefix("ERR ").unwrap_or(resp).to_string())
-    }
-}
-
-/// 拉取完整文字（或图片尺寸说明），供历史窗口悬停显示
-pub fn api_text(id: u64) -> Result<String, String> {
-    let mut stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], API_PORT)), Duration::from_secs(2))
-        .map_err(|_| "无法连接剪切板历史".to_string())?;
-    write!(stream, "TEXT {id}\n").map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new(stream);
-    let mut head = String::new();
-    reader.read_line(&mut head).map_err(|e| e.to_string())?;
-    let head = head.trim_end();
-    if let Some(rest) = head.strip_prefix("OK ") {
-        let n: usize = rest.parse().map_err(|e| format!("{e}"))?;
-        if n > MAX_BYTES {
-            return Err("内容过大".into());
-        }
-        let mut buf = vec![0u8; n];
-        reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
-        String::from_utf8(buf).map_err(|e| e.to_string())
-    } else {
-        Err(head.strip_prefix("ERR ").unwrap_or(head).to_string())
-    }
-}
-
-/// 拉取图片缩略图：(宽, 高, RGBA)
-pub fn api_thumb(id: u64) -> Result<(u32, u32, Vec<u8>), String> {
-    let mut stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], API_PORT)), Duration::from_secs(2))
-        .map_err(|_| "无法连接剪切板历史".to_string())?;
-    write!(stream, "THUMB {id}\n").map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new(stream);
-    let mut head = String::new();
-    reader.read_line(&mut head).map_err(|e| e.to_string())?;
-    let head = head.trim_end();
-    if let Some(rest) = head.strip_prefix("OK ") {
-        let mut parts = rest.split_whitespace();
-        let w: u32 = parts.next().ok_or("缩略图头不完整")?.parse().map_err(|e| format!("{e}"))?;
-        let h: u32 = parts.next().ok_or("缩略图头不完整")?.parse().map_err(|e| format!("{e}"))?;
-        let n: usize = parts.next().ok_or("缩略图头不完整")?.parse().map_err(|e| format!("{e}"))?;
-        if n > MAX_BYTES || n != (w as usize).saturating_mul(h as usize).saturating_mul(4) {
-            return Err("缩略图尺寸异常".into());
-        }
-        let mut rgba = vec![0u8; n];
-        reader.read_exact(&mut rgba).map_err(|e| e.to_string())?;
-        Ok((w, h, rgba))
-    } else {
-        Err(head.strip_prefix("ERR ").unwrap_or(head).to_string())
-    }
-}
-
-/// 拉取预览原图（最长边不超过 2048）：(宽, 高, RGBA)
-pub fn api_image(id: u64) -> Result<(u32, u32, Vec<u8>), String> {
-    let mut stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], API_PORT)), Duration::from_secs(5))
-        .map_err(|_| "无法连接剪切板历史".to_string())?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
-    write!(stream, "IMAGE {id}\n").map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new(stream);
-    let mut head = String::new();
-    reader.read_line(&mut head).map_err(|e| e.to_string())?;
-    let head = head.trim_end();
-    if let Some(rest) = head.strip_prefix("OK ") {
-        let mut parts = rest.split_whitespace();
-        let w: u32 = parts.next().ok_or("预览图头不完整")?.parse().map_err(|e| format!("{e}"))?;
-        let h: u32 = parts.next().ok_or("预览图头不完整")?.parse().map_err(|e| format!("{e}"))?;
-        let n: usize = parts.next().ok_or("预览图头不完整")?.parse().map_err(|e| format!("{e}"))?;
-        if n > MAX_BYTES || n != (w as usize).saturating_mul(h as usize).saturating_mul(4) {
-            return Err("预览图尺寸异常".into());
-        }
-        let mut rgba = vec![0u8; n];
-        reader.read_exact(&mut rgba).map_err(|e| e.to_string())?;
-        Ok((w, h, rgba))
-    } else {
-        Err(head.strip_prefix("ERR ").unwrap_or(head).to_string())
-    }
-}
-
-/// 最近邻缩小 RGBA，最长边不超过 `max_side`
-fn downscale_rgba(width: u32, height: u32, rgba: &[u8], max_side: u32) -> (u32, u32, Vec<u8>) {
-    let long = width.max(height).max(1);
-    let scale = (max_side as f32 / long as f32).min(1.0);
-    let tw = ((width as f32 * scale).round() as u32).max(1);
-    let th = ((height as f32 * scale).round() as u32).max(1);
-    if tw == width && th == height {
-        return (width, height, rgba.to_vec());
-    }
-    let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
-    for y in 0..th {
-        for x in 0..tw {
-            let sx = (x as u64 * width as u64 / tw as u64) as u32;
-            let sy = (y as u64 * height as u64 / th as u64) as u32;
-            let si = ((sy * width + sx) * 4) as usize;
-            let di = ((y * tw + x) * 4) as usize;
-            if si + 4 <= rgba.len() {
-                out[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
-            }
-        }
-    }
-    (tw, th, out)
-}
-
-// ---- 编解码 / 读写 ----
-
-fn preview_text(t: &str) -> String {
-    let flat: String = t.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
-    let flat = flat.trim();
-    let mut out: String = flat.chars().take(80).collect();
-    if flat.chars().count() > 80 {
-        out.push('…');
-    }
-    out.replace('\t', " ")
-}
-
-fn fingerprint(p: &Payload) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let feed = |h: &mut u64, b: u8| {
-        *h ^= u64::from(b);
-        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    match p {
-        Payload::Text(t) => {
-            feed(&mut h, 1);
-            for b in t.as_bytes() {
-                feed(&mut h, *b);
-            }
-        }
-        Payload::Image { width, height, rgba } => {
-            feed(&mut h, 2);
-            for b in width.to_le_bytes() {
-                feed(&mut h, b);
-            }
-            for b in height.to_le_bytes() {
-                feed(&mut h, b);
-            }
-            // 大图只抽样，避免每次全量哈希
-            let step = (rgba.len() / 4096).max(1);
-            for (i, b) in rgba.iter().enumerate() {
-                if i % step == 0 {
-                    feed(&mut h, *b);
-                }
-            }
-            feed(&mut h, (rgba.len() as u8).wrapping_add((rgba.len() >> 8) as u8));
-        }
-    }
-    h
-}
-
-fn read_local() -> Result<Option<Payload>, String> {
-    let mut cb = Clipboard::new().map_err(|e| e.to_string())?;
-    if let Ok(img) = cb.get_image() {
-        let needed = (img.width as usize).saturating_mul(img.height as usize).saturating_mul(4);
-        if needed == 0 {
-            return Ok(None);
-        }
-        if needed > MAX_BYTES || img.bytes.len() < needed {
-            return Err(format!("图片太大或数据不完整（约 {} 字节，上限 {MAX_BYTES}）", img.bytes.len()));
-        }
-        return Ok(Some(Payload::Image {
-            width: img.width as u32,
-            height: img.height as u32,
-            rgba: img.bytes[..needed].to_vec(),
-        }));
-    }
-    match cb.get_text() {
-        Ok(t) if !t.is_empty() => {
-            if t.len() > MAX_BYTES {
-                return Err(format!("文字太长（{} 字节，上限 {MAX_BYTES}）", t.len()));
-            }
-            Ok(Some(Payload::Text(t)))
-        }
-        _ => Ok(None),
-    }
-}
-
-fn write_local(payload: &Payload) -> Result<(), String> {
-    let mut cb = Clipboard::new().map_err(|e| e.to_string())?;
-    match payload {
-        Payload::Text(t) => cb.set_text(t.clone()).map_err(|e| e.to_string()),
-        Payload::Image { width, height, rgba } => cb
-            .set_image(ImageData {
-                width: *width as usize,
-                height: *height as usize,
-                bytes: rgba.clone().into(),
-            })
-            .map_err(|e| e.to_string()),
-    }
-}
-
-fn encode(group: u64, from_ch: u8, payload: &Payload) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&group.to_be_bytes());
-    out.push(from_ch);
-    match payload {
-        Payload::Text(t) => {
-            let b = t.as_bytes();
-            if b.len() > MAX_BYTES {
-                return Err("文字太长".into());
-            }
-            out.push(KIND_TEXT);
-            out.extend_from_slice(&(b.len() as u32).to_be_bytes());
-            out.extend_from_slice(b);
-        }
-        Payload::Image { width, height, rgba } => {
-            if rgba.len() > MAX_BYTES {
-                return Err("图片太大".into());
-            }
-            out.push(KIND_IMAGE);
-            out.extend_from_slice(&width.to_be_bytes());
-            out.extend_from_slice(&height.to_be_bytes());
-            out.extend_from_slice(&(rgba.len() as u32).to_be_bytes());
-            out.extend_from_slice(rgba);
-        }
-    }
-    Ok(out)
-}
-
-fn decode_body(buf: &[u8], kind_at: usize, from_ch: u8) -> Result<(u8, Payload), String> {
-    let kind = *buf.get(kind_at).ok_or("包太短")?;
-    match kind {
-        KIND_TEXT => {
-            if buf.len() < kind_at + 1 + 4 {
-                return Err("包太短".into());
-            }
-            let len = u32::from_be_bytes(buf[kind_at + 1..kind_at + 5].try_into().unwrap()) as usize;
-            let start = kind_at + 5;
-            if len > MAX_BYTES || start + len != buf.len() {
-                return Err("文字长度异常".into());
-            }
-            let s = std::str::from_utf8(&buf[start..start + len]).map_err(|e| e.to_string())?;
-            Ok((from_ch, Payload::Text(s.to_string())))
-        }
-        KIND_IMAGE => {
-            if buf.len() < kind_at + 1 + 12 {
-                return Err("图片头太短".into());
-            }
-            let width = u32::from_be_bytes(buf[kind_at + 1..kind_at + 5].try_into().unwrap());
-            let height = u32::from_be_bytes(buf[kind_at + 5..kind_at + 9].try_into().unwrap());
-            let len = u32::from_be_bytes(buf[kind_at + 9..kind_at + 13].try_into().unwrap()) as usize;
-            let start = kind_at + 13;
-            let expect = (width as usize).saturating_mul(height as usize).saturating_mul(4);
-            if len != expect || len > MAX_BYTES || start + len != buf.len() {
-                return Err("图片尺寸与数据不符".into());
-            }
-            Ok((from_ch, Payload::Image { width, height, rgba: buf[start..start + len].to_vec() }))
-        }
-        _ => Err(format!("未知类型 {kind}")),
-    }
-}
-
-fn decode(buf: &[u8], expect_group: u64) -> Result<(u8, Payload), String> {
-    if buf.len() < 9 + 8 + 1 + 4 {
-        return Err("包太短".into());
-    }
-    let group = u64::from_be_bytes(buf[9..17].try_into().unwrap());
-    if group != expect_group {
-        return Err("分组不匹配，已忽略".into());
-    }
-    if &buf[..9] == MAGIC {
-        // v2: magic + group + from_ch + kind + ...
-        decode_body(buf, 18, buf[17])
-    } else if &buf[..9] == MAGIC_V1 {
-        // v1: magic + group + kind + ...（无通道号）
-        decode_body(buf, 17, 0)
-    } else {
-        Err("不是 easyflow 剪切板包（两边请升级到同一版本）".into())
-    }
-}
-
-fn send_payload(addr: SocketAddr, group: u64, from_ch: u8, payload: &Payload) -> Result<(), String> {
-    send_payload_timeout(addr, group, from_ch, payload, IO_TIMEOUT)
-}
-
-fn send_payload_timeout(
-    addr: SocketAddr,
-    group: u64,
-    from_ch: u8,
-    payload: &Payload,
-    timeout: Duration,
-) -> Result<(), String> {
-    let bytes = encode(group, from_ch, payload)?;
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
-    let _ = stream.set_write_timeout(Some(timeout.max(IO_TIMEOUT)));
-    stream.write_all(&bytes).map_err(|e| e.to_string())?;
-    let _ = stream.shutdown(Shutdown::Both);
-    Ok(())
-}
-
-fn recv_packet(stream: &mut TcpStream, expect_group: u64) -> Result<(u8, Payload), String> {
-    let mut buf = Vec::new();
-    stream.take(MAX_BYTES as u64 + 64).read_to_end(&mut buf).map_err(|e| e.to_string())?;
-    decode(&buf, expect_group)
 }
 
 #[cfg(test)]
