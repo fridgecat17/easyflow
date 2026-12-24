@@ -153,36 +153,78 @@ impl Config {
     }
 }
 
-/// 按顺序查找并解析配置文件：显式路径，或 程序旁边 / ~/.config
-pub fn load(explicit: Option<PathBuf>) -> Result<Config, String> {
-    let candidates = candidates(explicit);
-    for p in &candidates {
-        if let Ok(text) = std::fs::read_to_string(p) {
-            return Config::parse(&text).map_err(|e| format!("{}: {e}", p.display()));
+/// 默认配置文件：用户目录，不跟程序安装位置走。
+/// Windows：`%LOCALAPPDATA%\easyflow\easyflow.toml`
+/// macOS：`~/.config/easyflow.toml`
+pub fn default_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(base) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(base).join("easyflow").join("easyflow.toml");
+        }
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            return PathBuf::from(home).join("AppData").join("Local").join("easyflow").join("easyflow.toml");
         }
     }
-    Err(format!(
-        "找不到配置文件，已查找: {}\n可参考 easyflow.example.toml",
-        candidates.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
-    ))
-}
-
-fn candidates(explicit: Option<PathBuf>) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(p) = explicit {
-        candidates.push(p);
-    } else {
-        if let Ok(exe) = std::env::current_exe() {
-            candidates.push(exe.with_file_name("easyflow.toml"));
-        }
+    #[cfg(not(windows))]
+    {
         if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-            candidates.push(PathBuf::from(home).join(".config").join("easyflow.toml"));
+            return PathBuf::from(home).join(".config").join("easyflow.toml");
         }
     }
-    candidates
+    PathBuf::from("easyflow.toml")
 }
 
-/// 把向导的结果写成配置文件（放在程序旁边，旧文件备份为 .bak）
+/// 旧版可能把配置放在程序旁边，或 `%USERPROFILE%\.config`。用户目录还没有时拷过来。
+fn migrate_legacy() {
+    let dest = default_path();
+    if dest.exists() {
+        return;
+    }
+    let mut legacy = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        legacy.push(exe.with_file_name("easyflow.toml"));
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        legacy.push(PathBuf::from(home).join(".config").join("easyflow.toml"));
+    }
+    for src in legacy {
+        if src == dest || !src.exists() {
+            continue;
+        }
+        if let Some(dir) = dest.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::copy(&src, &dest);
+        return;
+    }
+}
+
+/// 准备用户目录：建目录，并把旧位置的配置迁过来。第一次运行由向导写出配置文件。
+pub fn prepare() {
+    if let Some(dir) = default_path().parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    migrate_legacy();
+}
+
+/// 解析配置文件：显式 `-c` 路径，否则用户目录（必要时从旧位置迁移）
+pub fn load(explicit: Option<PathBuf>) -> Result<Config, String> {
+    let custom = explicit.is_some();
+    let path = if let Some(p) = explicit {
+        p
+    } else {
+        prepare();
+        default_path()
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Config::parse(&text).map_err(|e| format!("{}: {e}", path.display())),
+        Err(_) if custom => Err(format!("找不到配置文件: {}", path.display())),
+        Err(_) => Err(format!("找不到配置文件: {}（第一次运行请先完成设置向导）", path.display())),
+    }
+}
+
+/// 把向导的结果写成配置文件（用户目录，旧文件备份为 .bak）
 pub fn save(me: u8, edges: &[(Edge, u8)]) -> Result<PathBuf, String> {
     let mut text = format!("# 由 easyflow setup 生成。这台电脑 = 通道 {me}\n");
     text.push_str(&format!("self_channel = {me}\n"));
@@ -221,16 +263,10 @@ pub fn save(me: u8, edges: &[(Edge, u8)]) -> Result<PathBuf, String> {
     for (e, ch) in edges {
         text.push_str(&format!("{} = {ch}\n", e.name()));
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    // 放在 macOS 的 .app 包里时不能往包内写（会破坏签名），改放 ~/.config
-    let path = if exe.to_string_lossy().contains(".app/Contents/") {
-        let home = std::env::var("HOME").map_err(|e| e.to_string())?;
-        let dir = PathBuf::from(home).join(".config");
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        dir.join("easyflow.toml")
-    } else {
-        exe.with_file_name("easyflow.toml")
-    };
+    let path = default_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
     if path.exists() {
         let _ = std::fs::rename(&path, path.with_extension("toml.bak"));
     }
@@ -290,10 +326,12 @@ fn strip_comment(s: &str) -> &str {
     s
 }
 
-/// 正在使用的配置文件路径（第一个存在的候选）
+/// 正在使用的配置文件路径（用户目录；必要时先从旧位置迁移）
 #[cfg(any(windows, target_os = "macos"))]
 pub fn active_path() -> Option<PathBuf> {
-    candidates(None).into_iter().find(|p| p.exists())
+    prepare();
+    let path = default_path();
+    path.exists().then_some(path)
 }
 
 /// 配置文件的最后修改时间：托盘 / 菜单栏程序靠它发现“设置窗口或手动改过了配置”
@@ -351,6 +389,24 @@ pub fn set_peer_options(group: &str, hosts: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_path_is_under_user_dir() {
+        let p = default_path();
+        assert_eq!(p.file_name().unwrap(), "easyflow.toml");
+        let s = p.to_string_lossy();
+        #[cfg(windows)]
+        {
+            let base = std::env::var("LOCALAPPDATA").or_else(|_| std::env::var("USERPROFILE")).unwrap();
+            assert!(s.starts_with(&base), "{s} 应在用户目录 {base} 下");
+            assert!(!s.contains("\\dist\\"), "{s} 不应写到程序目录");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let home = std::env::var("HOME").unwrap();
+            assert_eq!(p, PathBuf::from(home).join(".config").join("easyflow.toml"));
+        }
+    }
 
     #[test]
     fn defaults_peer_check_off_and_force_on() {

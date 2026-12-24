@@ -183,7 +183,7 @@ pub fn ensure_lan_firewall() {
         .creation_flags(CREATE_NO_WINDOW)
         .output();
     if out.map(|o| !o.status.success()).unwrap_or(true) {
-        eprintln!(
+        crate::note!(
             "未能自动添加防火墙规则。若 Mac 能看到本机、本机看不到 Mac，请在 Windows 防火墙里允许 easyflow，或放行 UDP 47653 / TCP 47654。"
         );
     }

@@ -8,6 +8,7 @@ mod config;
 #[cfg(any(windows, target_os = "macos"))]
 mod gui;
 mod hidpp;
+mod log;
 mod peers;
 mod platform;
 #[cfg(any(windows, target_os = "macos"))]
@@ -34,14 +35,14 @@ easyflow - 贴屏幕边缘切换罗技 Easy-Switch 设备（不需要 Logi Optio
   easyflow uninstall               取消开机自启
 
 选项:
-  -c, --config <文件>              指定配置文件（默认：程序旁边的 easyflow.toml）
+  -c, --config <文件>              指定配置文件（默认：用户目录里的 easyflow.toml）
   -v, --verbose                    输出详细诊断信息
 ";
 
 fn main() {
     platform::attach_console();
     if let Err(e) = run() {
-        eprintln!("错误: {e}");
+        note!("错误: {e}");
         // Windows 是 GUI 子系统，双击时没有控制台，只能弹框；macOS 只在图形模式下弹框，命令行用法只打印
         #[cfg(windows)]
         gui::error_box(&e);
@@ -76,6 +77,7 @@ fn run() -> Result<(), String> {
     }
 
     hidpp::VERBOSE.store(verbose, std::sync::atomic::Ordering::Relaxed);
+    config::prepare();
     // 设置 / 向导窗口（egui）：自己管理 DPI，所以放在 platform::init() 之前
     #[cfg(any(windows, target_os = "macos"))]
     match cmd.as_deref() {
@@ -84,6 +86,7 @@ fn run() -> Result<(), String> {
         Some("ui-history") => return ui::run(ui::Mode::History),
         _ => {}
     }
+    log::init();
     platform::init();
     match cmd.as_deref() {
         // 双击 / 开机自启：图形界面
@@ -108,7 +111,7 @@ fn run() -> Result<(), String> {
         Some("watch") => watch_cli(config::load(cfg_path)?, hidden, verbose),
         Some("install") => {
             platform::autostart(true)?;
-            println!("已设置开机自启（记得把 easyflow.toml 放在程序旁边）");
+            println!("已设置开机自启");
             Ok(())
         }
         Some("uninstall") => {

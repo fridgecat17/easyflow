@@ -15,14 +15,14 @@ pub fn do_switch(api: &mut HidApi, ch: u8, only: &[String], verbose: bool) {
     let (sent, skipped) = hidpp::switch(&eps, ch, only);
     if sent.is_empty() {
         if eps.is_empty() {
-            println!("没有找到设备（鼠标可能不在这台电脑上）");
+            crate::note!("没有找到设备（鼠标可能不在这台电脑上）");
         } else if skipped > 0 {
-            println!("设备已在通道 {ch}，或没有这个通道，无需切换");
+            crate::note!("设备已在通道 {ch}，或没有这个通道，无需切换");
         } else {
-            println!("没有匹配 only 过滤条件的设备");
+            crate::note!("没有匹配 only 过滤条件的设备");
         }
     } else {
-        println!("已切换到通道 {ch}: {}", sent.join(", "));
+        crate::note!("已切换到通道 {ch}: {}", sent.join(", "));
     }
 }
 
@@ -104,7 +104,7 @@ impl Watcher {
                 platform::ensure_lan_firewall();
                 self.peers = Peers::start();
                 if self.peers.is_none() {
-                    eprintln!("无法监听心跳端口，在线检查 / 剪切板同步可能不可用");
+                    crate::note!("无法监听心跳端口，在线检查 / 剪切板同步可能不可用");
                 }
             }
             if let Some(p) = &self.peers {
@@ -121,7 +121,7 @@ impl Watcher {
             if self.clip.is_none() {
                 self.clip = ClipHub::start();
                 if self.clip.is_none() {
-                    eprintln!("无法启动本机剪切板历史（端口 {} 可能被占用）", clip::API_PORT);
+                    crate::note!("无法启动本机剪切板历史（端口 {} 可能被占用）", clip::API_PORT);
                 }
             }
             if let Some(c) = &self.clip {
@@ -146,7 +146,7 @@ impl Watcher {
     }
 
     fn say(&self, text: &str) {
-        println!("{text}");
+        crate::note!("{text}");
         if let Some(n) = &self.notifier {
             n("easyflow", text);
         }
@@ -183,7 +183,7 @@ impl Watcher {
         let hit = platform::cursor().and_then(|(x, y)| zone(&self.cfg, x, y));
         if let Some((edge, ch, forced)) = self.step(hit, Instant::now()) {
             let how = if forced { "（强制）" } else { "" };
-            println!("光标贴住 {} 边 -> 切换到通道 {ch}{how}", edge.name());
+            crate::note!("光标贴住 {} 边 -> 切换到通道 {ch}{how}", edge.name());
             self.push_clipboard(ch);
             do_switch(&mut self.api, ch, &self.cfg.only, self.verbose);
         }
@@ -200,7 +200,7 @@ impl Watcher {
             let ips = peers.clipboard_ips(ch);
             let relay = !self.cfg.clip_relay_ssh.is_empty() && !self.cfg.clip_relay_token.is_empty();
             if ips.is_empty() && !relay {
-                eprintln!(
+                crate::note!(
                     "剪切板同步：还不知道通道 {ch} 的地址（对面需开 easyflow；对方地址请填局域网 IP，主机名在 Windows 上经常解析失败）"
                 );
                 return;

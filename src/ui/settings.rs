@@ -133,7 +133,7 @@ fn scan() -> Result<Found, String> {
 
 /// 用系统默认的文本编辑器打开配置文件
 fn open_config_file() -> Result<(), String> {
-    let path = config::active_path().ok_or("找不到配置文件")?;
+    let path = config::active_path().ok_or("还没有配置文件，请先完成设置向导")?;
     #[cfg(windows)]
     let r = Command::new("notepad.exe").arg(&path).spawn();
     #[cfg(target_os = "macos")]
@@ -650,6 +650,11 @@ impl App {
             }
             if ui.button("打开配置文件").clicked() {
                 if let Err(e) = open_config_file() {
+                    self.set_status(true, e);
+                }
+            }
+            if ui.button("打开日志").clicked() {
+                if let Err(e) = crate::log::open() {
                     self.set_status(true, e);
                 }
             }

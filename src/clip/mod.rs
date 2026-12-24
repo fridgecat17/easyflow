@@ -13,7 +13,7 @@ pub use api::{api_image, api_list, api_paste, api_paused, api_relay, api_set_pau
 use relay::RelayLink;
 use crate::peers;
 use local::{downscale_rgba, fingerprint, preview_text, read_local, write_local};
-use proto::{decode, encode, recv_packet, send_payload, send_payload_timeout};
+use proto::{decode, encode, recv_packet, send_payload_timeout};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -35,6 +35,7 @@ pub fn paused() -> bool {
 
 pub fn set_paused(on: bool) {
     PAUSED.store(on, Ordering::Relaxed);
+    crate::note!("{}", if on { "已暂停贴边切换" } else { "已继续贴边切换" });
 }
 
 pub(super) const MAGIC: &[u8; 9] = b"EASYCLIP2";
@@ -109,13 +110,6 @@ impl ClipHub {
         Some(hub)
     }
 
-    pub fn stop(self: &Arc<Self>) {
-        self.stopped.store(true, Ordering::Relaxed);
-        self.set_lan_sync(false);
-        self.stop_relay();
-        let _ = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], API_PORT)), Duration::from_millis(200));
-    }
-
     pub fn set_group(&self, group: &str) {
         self.group.store(peers::group_hash(group), Ordering::Relaxed);
     }
@@ -132,7 +126,7 @@ impl ClipHub {
                 return;
             }
             let Ok(listener) = TcpListener::bind(("0.0.0.0", PORT)) else {
-                eprintln!("无法监听剪切板端口 {PORT}，局域网同步接收不可用");
+                crate::note!("无法监听剪切板端口 {PORT}，局域网同步接收不可用");
                 return;
             };
             let stop = Arc::new(AtomicBool::new(false));
@@ -196,10 +190,10 @@ impl ClipHub {
         match decode(packet, self.group.load(Ordering::Relaxed)) {
             Ok((from_ch, payload)) => {
                 if let Err(e) = self.apply_remote(from_ch, &payload) {
-                    eprintln!("写入剪切板失败: {e}");
+                    crate::note!("写入剪切板失败: {e}");
                 }
             }
-            Err(e) => eprintln!("接收中转剪切板失败: {e}"),
+            Err(e) => crate::note!("接收中转剪切板失败: {e}"),
         }
     }
 
@@ -214,7 +208,7 @@ impl ClipHub {
             let addr = SocketAddr::new(*ip, PORT);
             match send_payload_timeout(addr, g, from_ch, &payload, lan_timeout) {
                 Ok(()) => lan_ok = true,
-                Err(e) => eprintln!("发送剪切板到 {addr} 失败: {e}"),
+                Err(e) => crate::note!("发送剪切板到 {addr} 失败: {e}"),
             }
         }
         if lan_ok {
@@ -224,10 +218,10 @@ impl ClipHub {
         let relay = self.relay.lock().unwrap().clone();
         if let Some(r) = relay {
             if let Err(e) = r.send_clip(&packet) {
-                eprintln!("经中转发送剪切板失败: {e}");
+                crate::note!("经中转发送剪切板失败: {e}");
             }
         } else if ips.is_empty() {
-            eprintln!("剪切板同步：还不知道对方地址，且未配置中转");
+            crate::note!("剪切板同步：还不知道对方地址，且未配置中转");
         }
     }
 
@@ -242,10 +236,10 @@ impl ClipHub {
             match recv_packet(&mut stream, self.group.load(Ordering::Relaxed)) {
                 Ok((from_ch, payload)) => {
                     if let Err(e) = self.apply_remote(from_ch, &payload) {
-                        eprintln!("写入剪切板失败: {e}");
+                        crate::note!("写入剪切板失败: {e}");
                     }
                 }
-                Err(e) => eprintln!("接收剪切板失败: {e}"),
+                Err(e) => crate::note!("接收剪切板失败: {e}"),
             }
             let _ = stream.shutdown(Shutdown::Both);
         }
@@ -260,7 +254,7 @@ impl ClipHub {
             let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
             let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
             if let Err(e) = self.handle_api(stream) {
-                eprintln!("剪切板历史 API: {e}");
+                crate::note!("剪切板历史 API: {e}");
             }
         }
     }
@@ -471,21 +465,6 @@ impl ClipHub {
             self.last_fp.store(fp, Ordering::Relaxed);
             self.push_history(0, payload);
         }
-    }
-}
-
-/// 读取本机剪切板并推到对方；`from_ch` 是自己的通道号（0 = 未知，对面会显示成通道 1 兜底？发 0 时对面当未知）
-/// 对面协议里 from_ch=0 表示“未标明”，历史里显示「对面」。
-pub fn push_to(ip: IpAddr, group: &str, from_ch: u8) {
-    match read_local() {
-        Ok(Some(payload)) => {
-            let addr = SocketAddr::new(ip, PORT);
-            if let Err(e) = send_payload(addr, peers::group_hash(group), from_ch, &payload) {
-                eprintln!("发送剪切板到 {addr} 失败: {e}");
-            }
-        }
-        Ok(None) => {}
-        Err(e) => eprintln!("读取本机剪切板失败: {e}"),
     }
 }
 

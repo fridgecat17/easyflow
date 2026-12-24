@@ -176,6 +176,7 @@ unsafe fn fill_menu(menu: Id, delegate: Id) {
     add(if paused { "继续" } else { "暂停" }, Some(c"togglePause:"), false);
     add("设置…", Some(c"openSettings:"), false);
     add("剪切板历史…", Some(c"openHistory:"), false);
+    add("打开日志", Some(c"openLog:"), false);
 
     add_separator(menu);
     add("退出", Some(c"quit:"), false);
@@ -280,6 +281,12 @@ extern "C" fn on_open_history(_this: Id, _cmd: Sel, _sender: Id) {
     }
 }
 
+extern "C" fn on_open_log(_this: Id, _cmd: Sel, _sender: Id) {
+    if let Err(e) = crate::log::open() {
+        error_box(&e);
+    }
+}
+
 /// 配置文件被设置窗口（或手动）改动后，让正在运行的监听立即生效。配置有错时弹窗并保持旧设置。
 fn reload_config() {
     let cfg = match config::load(None) {
@@ -342,11 +349,12 @@ extern "C" fn on_quit(_this: Id, _cmd: Sel, _sender: Id) {
 /// 运行时创建一个 NSObject 子类，作为菜单动作和定时器的目标
 unsafe fn make_delegate() -> Id {
     let cls = objc_allocateClassPair(class(c"NSObject"), c"EasyflowDelegate".as_ptr(), 0);
-    let methods: [(&CStr, *const c_void); 9] = [
+    let methods: [(&CStr, *const c_void); 10] = [
         (c"tick:", on_tick as *const c_void),
         (c"togglePause:", on_toggle_pause as *const c_void),
         (c"openSettings:", on_open_settings as *const c_void),
         (c"openHistory:", on_open_history as *const c_void),
+        (c"openLog:", on_open_log as *const c_void),
         (c"quit:", on_quit as *const c_void),
         (c"menuNeedsUpdate:", on_menu_needs_update as *const c_void),
         (c"openInputMonitoring:", on_open_input_monitoring as *const c_void),

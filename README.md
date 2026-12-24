@@ -29,19 +29,15 @@
 2. 每台电脑双击运行（鼠标要连在本机）。按向导选对面在屏幕哪一边；之后托盘 / 菜单栏常驻。左键打开设置，右键打开菜单。设置「通用」里可暂停贴边切换。
 3. 光标贴边约 0.25 秒即可切换。
 
-也可 `easyflow settings` / `easyflow setup`。macOS 配置在 `~/.config/easyflow.toml`。
+也可 `easyflow settings` / `easyflow setup`。配置在用户目录：Windows 为 `%LOCALAPPDATA%\easyflow\easyflow.toml`，macOS 为 `~/.config/easyflow.toml`。
+
+运行日志写在用户目录：Windows 为 `%LOCALAPPDATA%\easyflow\easyflow.log`，macOS 为 `~/Library/Logs/easyflow.log`。设置页底部或托盘菜单可打开。
 
 ## 配置
 
-每台一份 `easyflow.toml`（程序旁，或 `~/.config`，或 `-c`）：
+第一次运行会打开向导，并在用户目录生成 `easyflow.toml`。之后用设置页修改，或点「打开配置文件」。也可用 `-c` 指定别的文件。改完约 1～2 秒生效。
 
-```toml
-# 本机在左（通道 1）、对面在右（通道 2）时，本机写：
-[edges]
-right = 2
-```
-
-更多选项见 [`easyflow.example.toml`](easyflow.example.toml)。改文件或点设置里「保存」后约 1～2 秒生效。
+设置页没有的项可以手改，例如 `dwell_ms`、`cooldown_ms`、`edge_margin`、`only`、`force_hold_ms`，以及中转用的 `clip_relay_ssh` / `clip_relay_token` / `clip_relay_port`。
 
 ## 局域网功能（默认关）
 
@@ -65,7 +61,7 @@ right = 2
 
 ```text
 easyflow                     向导 + 托盘 / 菜单栏
-easyflow settings            设置窗口
+easyflow settings            设置窗口（可打开配置和日志）
 easyflow setup               命令行向导
 easyflow list / switch <n>   列出设备 / 立即切通道
 easyflow watch [--hidden]    命令行贴边监听

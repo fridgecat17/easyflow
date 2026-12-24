@@ -1,3 +1,5 @@
 /target
 /dist
 easyflow.toml
+easyflow.log
+easyflow.log.old

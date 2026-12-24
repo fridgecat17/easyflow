@@ -87,10 +87,6 @@ pub(super) fn decode(buf: &[u8], expect_group: u64) -> Result<(u8, Payload), Str
     }
 }
 
-pub(super) fn send_payload(addr: SocketAddr, group: u64, from_ch: u8, payload: &Payload) -> Result<(), String> {
-    send_payload_timeout(addr, group, from_ch, payload, IO_TIMEOUT)
-}
-
 pub(super) fn send_payload_timeout(
     addr: SocketAddr,
     group: u64,

@@ -90,7 +90,7 @@ impl RelayLink {
         while !self.stop.load(Ordering::Relaxed) {
             if let Err(e) = self.session(&ssh_host, &token, port, &group, channel, &on_clip) {
                 if !self.stop.load(Ordering::Relaxed) {
-                    eprintln!("剪切板中转断开，将重试: {e}");
+                    crate::note!("剪切板中转断开，将重试: {e}");
                 }
             }
             if self.stop.load(Ordering::Relaxed) {

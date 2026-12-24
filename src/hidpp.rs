@@ -8,7 +8,7 @@ pub static VERBOSE: AtomicBool = AtomicBool::new(false);
 fn trace(dir: &str, b: &[u8]) {
     if VERBOSE.load(Ordering::Relaxed) {
         let hex: Vec<String> = b.iter().map(|x| format!("{x:02X}")).collect();
-        eprintln!("    {dir} {}", hex.join(" "));
+        crate::note!("    {dir} {}", hex.join(" "));
     }
 }
 use std::time::{Duration, Instant};
@@ -53,7 +53,7 @@ fn call(
     out[4..4 + params.len()].copy_from_slice(params);
     trace("->", &out);
     let w = dev.write(&out).map_err(|e| e.to_string())?;
-    if VERBOSE.load(Ordering::Relaxed) { eprintln!("    write ok: {w} bytes"); }
+    if VERBOSE.load(Ordering::Relaxed) { crate::note!("    write ok: {w} bytes"); }
 
     let deadline = Instant::now() + timeout;
     let mut buf = [0u8; 64];
@@ -164,7 +164,7 @@ pub fn discover(api: &mut HidApi, verbose: bool) -> Vec<Endpoint> {
         seen.push(path.clone());
 
         if verbose {
-            eprintln!(
+            crate::note!(
                 "[扫描] pid={:04X} page={:04X} usage={:04X} {}",
                 info.product_id(),
                 page,
@@ -176,7 +176,7 @@ pub fn discover(api: &mut HidApi, verbose: bool) -> Vec<Endpoint> {
             Ok(d) => Rc::new(d),
             Err(e) => {
                 if verbose {
-                    eprintln!("  打开失败: {e}");
+                    crate::note!("  打开失败: {e}");
                 }
                 continue;
             }
@@ -193,7 +193,7 @@ pub fn discover(api: &mut HidApi, verbose: bool) -> Vec<Endpoint> {
                 Ok(None) => {}
                 Err(e) => {
                     if verbose {
-                        eprintln!("  跳过该集合: {e}");
+                        crate::note!("  跳过该集合: {e}");
                     }
                     break;
                 }

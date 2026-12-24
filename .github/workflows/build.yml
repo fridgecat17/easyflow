@@ -51,7 +51,7 @@ jobs:
           $name = "easyflow-${{ matrix.target }}"
           New-Item -ItemType Directory $name | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/easyflow.exe" $name
-          Copy-Item easyflow.example.toml, LICENSE $name
+          Copy-Item LICENSE $name
           Compress-Archive -Path $name -DestinationPath "$name.zip"
 
       - name: Package (macOS)
@@ -60,7 +60,7 @@ jobs:
           name="easyflow-${{ matrix.target }}"
           mkdir "$name"
           sh macos/bundle.sh "target/${{ matrix.target }}/release/easyflow" "$name"
-          cp easyflow.example.toml LICENSE "$name/"
+          cp LICENSE "$name/"
           ditto -c -k --keepParent "$name" "$name.zip"
 
       - uses: actions/upload-artifact@v4

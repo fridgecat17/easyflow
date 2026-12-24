@@ -109,7 +109,7 @@ impl Peers {
             let c = peers.clone();
             std::thread::spawn(move || c.serve_ctrl(api));
         } else {
-            eprintln!("无法监听本机端口 {CTRL_PORT}，设置里「查找设备」不可用");
+            crate::note!("无法监听本机端口 {CTRL_PORT}，设置里「查找设备」不可用");
         }
         Some(peers)
     }
@@ -307,7 +307,7 @@ impl Peers {
                         if let Err(e) = sock.send_to(&pkt, dest) {
                             if !warned {
                                 warned = true;
-                                eprintln!("发送心跳失败（对方将认为这台电脑不在线）: {e}");
+                                crate::note!("发送心跳失败（对方将认为这台电脑不在线）: {e}");
                             }
                         }
                     }
