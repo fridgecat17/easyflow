@@ -24,6 +24,38 @@ pub struct RelayStatus {
     pub channels: Vec<u8>,
 }
 
+fn api_line(cmd: &str) -> Result<String, String> {
+    let mut stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], API_PORT)), Duration::from_secs(1))
+        .map_err(|_| "连不上托盘（请确认托盘 / 菜单栏在运行）".to_string())?;
+    stream.write_all(cmd.as_bytes()).map_err(|e| e.to_string())?;
+    if !cmd.ends_with('\n') {
+        stream.write_all(b"\n").map_err(|e| e.to_string())?;
+    }
+    let mut reader = BufReader::new(stream);
+    let mut head = String::new();
+    reader.read_line(&mut head).map_err(|e| e.to_string())?;
+    let head = head.trim_end().to_string();
+    if let Some(e) = head.strip_prefix("ERR ") {
+        return Err(e.to_string());
+    }
+    if !head.starts_with("OK") {
+        return Err(head);
+    }
+    Ok(head)
+}
+
+/// 托盘是否已暂停贴边切换
+pub fn api_paused() -> Result<bool, String> {
+    let head = api_line("PAUSED")?;
+    Ok(head.split_whitespace().nth(1) == Some("1"))
+}
+
+/// 设置暂停 / 继续。立即生效，不用点保存。
+pub fn api_set_paused(on: bool) -> Result<(), String> {
+    let _ = api_line(if on { "PAUSE 1" } else { "PAUSE 0" })?;
+    Ok(())
+}
+
 /// 向托盘进程要中继状态。
 pub fn api_relay() -> Result<RelayStatus, String> {
     let mut stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], API_PORT)), Duration::from_secs(1))

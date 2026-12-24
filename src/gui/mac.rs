@@ -2,6 +2,7 @@
 //! 这里通过 Objective-C 运行时直接调用 AppKit，不引入任何依赖。
 //! 功能与 Windows 版（win.rs）一致。
 
+use crate::clip;
 use crate::config;
 use crate::watch::Watcher;
 use crate::platform::scroll;
@@ -55,7 +56,7 @@ fn nsstring(s: &str) -> Id {
 
 thread_local! {
     static APP: RefCell<Option<Watcher>> = const { RefCell::new(None) };
-    static PAUSED: Cell<bool> = const { Cell::new(false) };
+    static LAST_PAUSED: Cell<bool> = const { Cell::new(false) };
     static STATUS_ITEM: Cell<usize> = const { Cell::new(0) };
     static TICKS: Cell<u32> = const { Cell::new(0) };
     static LAST_MISSING: Cell<u8> = const { Cell::new(0) };
@@ -110,7 +111,7 @@ fn info_box(text: &str) {
 // ---------------------------------------------------------------- 菜单栏
 
 fn status_symbol() -> &'static CStr {
-    if PAUSED.with(|p| p.get()) {
+    if clip::paused() {
         c"pause.circle"
     } else if missing_permissions() != 0 {
         c"exclamationmark.triangle"
@@ -161,7 +162,7 @@ unsafe fn add_separator(menu: Id) {
 
 /// 把菜单项填进 menu（每次展开菜单前都会重新填，所以状态总是最新的）
 unsafe fn fill_menu(menu: Id, delegate: Id) {
-    let paused = PAUSED.with(|p| p.get());
+    let paused = clip::paused();
     let add = |title: &str, action: Option<&CStr>, checked: bool| add_item(menu, delegate, title, action, checked);
     add(if paused { "easyflow - 已暂停" } else { "easyflow - 运行中" }, None, false);
     let missing = missing_permissions();
@@ -180,10 +181,10 @@ unsafe fn fill_menu(menu: Id, delegate: Id) {
     add("退出", Some(c"quit:"), false);
 }
 
-/// 按当前状态（暂停 / 权限）更新图标，并生成菜单
-unsafe fn refresh(delegate: Id) {
+/// 按当前状态（暂停 / 权限）更新图标
+unsafe fn refresh(_delegate: Id) {
     let item = STATUS_ITEM.with(|i| i.get()) as Id;
-    let paused = PAUSED.with(|p| p.get());
+    let paused = clip::paused();
 
     let button = send!(Id; item, c"button");
     let img = send!(Id; class(c"NSImage"), c"imageWithSystemSymbolName:accessibilityDescription:",
@@ -194,12 +195,16 @@ unsafe fn refresh(delegate: Id) {
         send!((); img, c"setTemplate:", 1i8 => i8);
         send!((); button, c"setImage:", img => Id);
     }
+    LAST_PAUSED.with(|p| p.set(paused));
+}
 
+/// 右键弹出菜单。左键打开设置，所以不能把菜单绑在 status item 上。
+unsafe fn popup_menu(delegate: Id) {
+    let item = STATUS_ITEM.with(|i| i.get()) as Id;
     let menu = send!(Id; send!(Id; class(c"NSMenu"), c"alloc"), c"init");
-    send!((); menu, c"setDelegate:", delegate => Id); // 展开前触发 menuNeedsUpdate:
+    send!((); menu, c"setDelegate:", delegate => Id);
     fill_menu(menu, delegate);
-
-    send!((); item, c"setMenu:", menu => Id);
+    send!((); item, c"popUpStatusItemMenu:", menu => Id);
     send!((); menu, c"release");
 }
 
@@ -223,7 +228,14 @@ extern "C" fn on_tick(_this: Id, _cmd: Sel, _timer: Id) {
             }
         }
     }
-    if PAUSED.with(|p| p.get()) {
+    let paused = clip::paused();
+    if LAST_PAUSED.with(|p| p.replace(paused)) != paused {
+        let d = DELEGATE.with(|d| d.get()) as Id;
+        if !d.is_null() {
+            unsafe { refresh(d) };
+        }
+    }
+    if paused {
         return;
     }
     APP.with(|a| {
@@ -236,8 +248,24 @@ extern "C" fn on_tick(_this: Id, _cmd: Sel, _timer: Id) {
 }
 
 extern "C" fn on_toggle_pause(this: Id, _cmd: Sel, _sender: Id) {
-    PAUSED.with(|p| p.set(!p.get()));
+    clip::set_paused(!clip::paused());
     unsafe { refresh(this) };
+}
+
+extern "C" fn on_status_click(this: Id, _cmd: Sel, _sender: Id) {
+    unsafe {
+        let app = send!(Id; class(c"NSApplication"), c"sharedApplication");
+        let event = send!(Id; app, c"currentEvent");
+        let ty = if event.is_null() { 2 } else { send!(isize; event, c"type") };
+        let flags = if event.is_null() { 0 } else { send!(u64; event, c"modifierFlags") };
+        // 4 = 右键抬起；左键 + Control 也当右键
+        let menu = ty == 4 || (ty == 2 && flags & (1 << 18) != 0);
+        if menu {
+            popup_menu(this);
+        } else if let Err(e) = ui::open_settings() {
+            error_box(&e);
+        }
+    }
 }
 
 extern "C" fn on_open_settings(_this: Id, _cmd: Sel, _sender: Id) {
@@ -314,7 +342,7 @@ extern "C" fn on_quit(_this: Id, _cmd: Sel, _sender: Id) {
 /// 运行时创建一个 NSObject 子类，作为菜单动作和定时器的目标
 unsafe fn make_delegate() -> Id {
     let cls = objc_allocateClassPair(class(c"NSObject"), c"EasyflowDelegate".as_ptr(), 0);
-    let methods: [(&CStr, *const c_void); 8] = [
+    let methods: [(&CStr, *const c_void); 9] = [
         (c"tick:", on_tick as *const c_void),
         (c"togglePause:", on_toggle_pause as *const c_void),
         (c"openSettings:", on_open_settings as *const c_void),
@@ -323,6 +351,7 @@ unsafe fn make_delegate() -> Id {
         (c"menuNeedsUpdate:", on_menu_needs_update as *const c_void),
         (c"openInputMonitoring:", on_open_input_monitoring as *const c_void),
         (c"openAccessibility:", on_open_accessibility as *const c_void),
+        (c"statusClick:", on_status_click as *const c_void),
     ];
     for (name, imp) in methods {
         class_addMethod(cls, sel(name), imp, c"v@:@".as_ptr());
@@ -376,6 +405,11 @@ pub fn run() -> Result<(), String> {
         let item = send!(Id; bar, c"statusItemWithLength:", -1.0f64 => f64); // NSVariableStatusItemLength
         send!(Id; item, c"retain");
         STATUS_ITEM.with(|i| i.set(item as usize));
+        let button = send!(Id; item, c"button");
+        send!((); button, c"setTarget:", delegate => Id);
+        send!((); button, c"setAction:", sel(c"statusClick:") => Sel);
+        // 左键抬起 | 右键抬起
+        send!((); button, c"sendActionOn:", 20isize => isize);
         refresh(delegate);
 
         let timer = send!(Id; class(c"NSTimer"), c"timerWithTimeInterval:target:selector:userInfo:repeats:",

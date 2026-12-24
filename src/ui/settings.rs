@@ -75,6 +75,8 @@ pub(super) struct App {
     /// 中继在线状态；None = 还没问到（旧进程或服务未起来）
     relay: Option<clip::RelayStatus>,
     settings_tab: SettingsTab,
+    /// 托盘是否暂停；None = 还没问到
+    paused: Option<bool>,
 }
 
 fn load_form() -> (Form, Option<String>) {
@@ -158,8 +160,10 @@ impl App {
             was_discovering: false,
             relay: None,
             settings_tab: SettingsTab::General,
+            paused: None,
         };
         app.poll_peers(true);
+        app.poll_pause();
         app
     }
 
@@ -177,6 +181,7 @@ impl App {
             self.peer_list = list;
         }
         self.relay = clip::api_relay().ok();
+        self.poll_pause();
         if self.was_discovering && !self.discovering {
             let n = self.peer_list.iter().filter(|p| p.online || p.channel != 0).count();
             let _ = self.persist_found_hosts();
@@ -190,6 +195,10 @@ impl App {
             ));
         }
         self.was_discovering = self.discovering;
+    }
+
+    fn poll_pause(&mut self) {
+        self.paused = clip::api_paused().ok();
     }
 
     fn relay_peer_channels(&self) -> Vec<u8> {
@@ -503,7 +512,7 @@ impl App {
         let place = "屏幕右下角的托盘（可能收在“^”里）";
         #[cfg(target_os = "macos")]
         let place = "屏幕顶部的菜单栏";
-        ui.label(format!("已在{place}运行。贴边即可切换；改设置点图标里的「设置…」。"));
+        ui.label(format!("已在{place}运行。贴边即可切换；左键点图标打开设置，右键打开菜单。"));
         ui.add_space(14.0);
         if ui.button("完成").clicked() {
             Self::close(ui.ctx());
@@ -524,6 +533,7 @@ impl App {
             SettingsTab::General => self.ui_settings_general(ui),
             SettingsTab::Lan => self.ui_settings_lan(ui),
         }
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
 
         ui.add_space(4.0);
         self.status_line(ui);
@@ -551,6 +561,35 @@ impl App {
     }
 
     fn ui_settings_general(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("运行状态").strong());
+        match self.paused {
+            Some(true) => {
+                ui.label(RichText::new("已暂停，贴边不会切换。").color(Color32::from_rgb(180, 140, 40)));
+            }
+            Some(false) => {
+                ui.label(RichText::new("运行中，贴边会切换。").color(GREEN));
+            }
+            None => {
+                ui.label(RichText::new("状态未知（需托盘 / 菜单栏在运行）").weak());
+            }
+        }
+        ui.horizontal(|ui| {
+            let can = self.paused.is_some();
+            let paused = self.paused.unwrap_or(false);
+            if ui.add_enabled(can, egui::Button::new(if paused { "继续" } else { "暂停" })).clicked() {
+                match clip::api_set_paused(!paused) {
+                    Ok(()) => {
+                        self.paused = Some(!paused);
+                        self.status = Some((
+                            false,
+                            if paused { "已继续。".into() } else { "已暂停。".into() },
+                        ));
+                    }
+                    Err(e) => self.status = Some((true, e)),
+                }
+            }
+        });
+        ui.add_space(8.0);
         ui.label(RichText::new("屏幕边缘").strong());
         match config::load(None) {
             Ok(c) => {

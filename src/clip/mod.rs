@@ -8,7 +8,7 @@ mod local;
 mod proto;
 mod relay;
 
-pub use api::{api_image, api_list, api_paste, api_relay, api_text, api_thumb, HistItem, RelayStatus};
+pub use api::{api_image, api_list, api_paste, api_paused, api_relay, api_set_paused, api_text, api_thumb, HistItem, RelayStatus};
 
 use relay::RelayLink;
 use crate::peers;
@@ -25,6 +25,17 @@ use std::time::Duration;
 pub const PORT: u16 = 47654;
 /// 历史窗口本机 API（只绑 127.0.0.1）
 pub const API_PORT: u16 = 47655;
+
+/// 托盘 / 菜单栏是否暂停贴边切换。设置窗口通过本机 API 读写。
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+pub fn paused() -> bool {
+    PAUSED.load(Ordering::Relaxed)
+}
+
+pub fn set_paused(on: bool) {
+    PAUSED.store(on, Ordering::Relaxed);
+}
 
 pub(super) const MAGIC: &[u8; 9] = b"EASYCLIP2";
 /// 旧版协议（无通道号）；接收时仍识别，避免一边升级后同步全断
@@ -320,6 +331,20 @@ impl ClipHub {
             }
         } else if cmd == "RELAY" {
             stream.write_all(self.relay_status_text().as_bytes()).map_err(|e| e.to_string())?;
+        } else if cmd == "PAUSED" {
+            let n = if paused() { 1 } else { 0 };
+            stream.write_all(format!("OK {n}\n").as_bytes()).map_err(|e| e.to_string())?;
+        } else if let Some(v) = cmd.strip_prefix("PAUSE ") {
+            match v.trim() {
+                "0" => set_paused(false),
+                "1" => set_paused(true),
+                _ => {
+                    stream.write_all(b"ERR PAUSE needs 0 or 1\n").map_err(|e| e.to_string())?;
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return Ok(());
+                }
+            }
+            stream.write_all(b"OK\n").map_err(|e| e.to_string())?;
         } else {
             stream.write_all(b"ERR unknown\n").map_err(|e| e.to_string())?;
         }

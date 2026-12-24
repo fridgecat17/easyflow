@@ -1,6 +1,7 @@
 //! Windows 托盘图标。设置 / 向导窗口在 ui 模块（egui），作为子进程打开。
 //! 这里直接调用 Win32，不引入任何依赖。
 
+use crate::clip;
 use crate::config;
 use crate::watch::Watcher;
 use crate::{platform, ui};
@@ -131,7 +132,7 @@ fn w(s: &str) -> Vec<u16> {
 
 thread_local! {
     static APP: RefCell<Option<Watcher>> = const { RefCell::new(None) };
-    static PAUSED: Cell<bool> = const { Cell::new(false) };
+    static LAST_PAUSED: Cell<bool> = const { Cell::new(false) };
     static TICKS: Cell<u32> = const { Cell::new(0) };
     static LAST_STAMP: Cell<Option<std::time::SystemTime>> = const { Cell::new(None) };
     static PENDING: Cell<bool> = const { Cell::new(false) };
@@ -239,15 +240,22 @@ fn watch_config() {
 }
 
 fn tip() -> &'static str {
-    if PAUSED.with(|p| p.get()) {
+    if clip::paused() {
         "easyflow（已暂停）"
     } else {
         "easyflow（运行中）"
     }
 }
 
+fn sync_pause_tip(hwnd: Hwnd) {
+    let paused = clip::paused();
+    if LAST_PAUSED.with(|p| p.replace(paused)) != paused {
+        tray(hwnd, 1, tip());
+    }
+}
+
 unsafe fn show_menu(hwnd: Hwnd) {
-    let paused = PAUSED.with(|p| p.get());
+    let paused = clip::paused();
     let menu = CreatePopupMenu();
     AppendMenuW(menu, 0x1, 0, w(if paused { "easyflow - 已暂停" } else { "easyflow - 运行中" }).as_ptr());
     AppendMenuW(menu, 0x800, 0, null());
@@ -266,8 +274,9 @@ unsafe fn show_menu(hwnd: Hwnd) {
 
     match cmd {
         1 => {
-            PAUSED.with(|p| p.set(!paused));
+            clip::set_paused(!paused);
             tray(hwnd, 1, tip());
+            LAST_PAUSED.with(|p| p.set(!paused));
         }
         2 => {
             if let Err(e) = ui::open_settings() {
@@ -295,7 +304,8 @@ unsafe extern "system" fn tray_proc(h: Hwnd, msg: u32, wp: usize, lp: isize) -> 
             }) {
                 watch_config();
             }
-            if !PAUSED.with(|p| p.get()) {
+            sync_pause_tip(h);
+            if !clip::paused() {
                 APP.with(|a| {
                     if let Ok(mut a) = a.try_borrow_mut() {
                         if let Some(watcher) = a.as_mut() {
@@ -308,8 +318,12 @@ unsafe extern "system" fn tray_proc(h: Hwnd, msg: u32, wp: usize, lp: isize) -> 
         }
         WM_TRAY => {
             let ev = (lp & 0xFFFF) as u32;
-            if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP {
+            if ev == WM_RBUTTONUP {
                 show_menu(h);
+            } else if ev == WM_LBUTTONUP {
+                if let Err(e) = ui::open_settings() {
+                    error_box(&e);
+                }
             }
             0
         }
