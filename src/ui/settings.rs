@@ -66,6 +66,8 @@ pub(super) struct App {
     autostart_now: bool,
     /// （是不是错误, 文字）
     status: Option<(bool, String)>,
+    /// 提示出现的时间；成功提示过几秒会自己消失
+    status_at: Option<Instant>,
     /// 查找设备时长（秒）
     discover_secs: u32,
     discovering: bool,
@@ -155,6 +157,7 @@ impl App {
             form,
             autostart_now,
             status: err.map(|e| (true, e)),
+            status_at: None,
             discover_secs: 30,
             discovering: false,
             discover_left: 0,
@@ -203,14 +206,14 @@ impl App {
         if self.was_discovering && !self.discovering {
             let n = self.peer_list.iter().filter(|p| p.online || p.channel != 0).count();
             let _ = self.persist_found_hosts();
-            self.status = Some((
+            self.set_status(
                 false,
                 if n == 0 {
                     "查找结束，没有找到同组设备。".into()
                 } else {
                     format!("查找结束，列表里有 {n} 台。")
                 },
-            ));
+            );
         }
         self.was_discovering = self.discovering;
     }
@@ -292,17 +295,19 @@ impl App {
                 };
                 let name = p.host.as_deref().unwrap_or("");
                 let relay_hit = self.peer_on_relay(p, &relay_peers);
-                let how = if p.online {
-                    "局域网在线"
+                // 局域网 IP 只在心跳还在时才是对方当前地址；中继在线时旁边的旧地址会误导
+                let mut line = if p.online {
+                    if name.is_empty() {
+                        format!("{ch}  ·  {}  ·  局域网在线", p.ip)
+                    } else {
+                        format!("{ch}  ·  {}  ·  {}  ·  局域网在线", p.ip, name)
+                    }
                 } else if relay_hit {
-                    "中继在线"
+                    format!("{ch}  ·  中继在线")
+                } else if name.is_empty() {
+                    format!("{ch}  ·  {}  ·  离线", p.ip)
                 } else {
-                    "离线"
-                };
-                let mut line = if name.is_empty() {
-                    format!("{ch}  ·  {}  ·  {how}", p.ip)
-                } else {
-                    format!("{ch}  ·  {}  ·  {}  ·  {how}", p.ip, name)
+                    format!("{ch}  ·  {}  ·  {}  ·  离线", p.ip, name)
                 };
                 if shown == 0 && relay_hit {
                     line.push_str("  ·  已对上中继");
@@ -350,7 +355,7 @@ impl App {
                     .map(|ch| (ch, old.iter().find(|(_, c)| *c == ch).map(|(e, _)| *e)))
                     .collect();
                 self.found = Some(found);
-                self.status = None;
+                self.clear_status();
                 self.screen = Screen::Assign;
             }
             Err(msg) => self.screen = Screen::NotFound(msg),
@@ -406,9 +411,39 @@ impl App {
         Ok(())
     }
 
+    fn set_status(&mut self, is_err: bool, text: String) {
+        self.status = Some((is_err, text));
+        self.status_at = Some(Instant::now());
+    }
+
+    fn clear_status(&mut self) {
+        self.status = None;
+        self.status_at = None;
+    }
+
+    /// 成功提示约 3 秒后消失；错误留到下一次操作。查找进行中的提示等到查找结束再换。
+    fn expire_status(&mut self, ctx: &egui::Context) {
+        let keep = match &self.status {
+            Some((true, _)) => true,
+            Some((false, text)) if text.starts_with("正在查找") => true,
+            Some((false, _)) => false,
+            None => return,
+        };
+        if keep {
+            return;
+        }
+        let Some(at) = self.status_at else { return };
+        let ttl = Duration::from_secs(3);
+        if at.elapsed() >= ttl {
+            self.clear_status();
+        } else {
+            ctx.request_repaint_after(ttl.saturating_sub(at.elapsed()));
+        }
+    }
+
     fn status_line(&self, ui: &mut egui::Ui) {
         if let Some((is_err, text)) = &self.status {
-            ui.label(RichText::new(text).color(if *is_err { RED } else { GREEN }));
+            ui.add(egui::Label::new(RichText::new(text).color(if *is_err { RED } else { GREEN })).truncate());
         }
     }
 
@@ -495,17 +530,17 @@ impl App {
             if ui.add_enabled(any, egui::Button::new("保存")).clicked() {
                 match self.save_wizard() {
                     Ok(()) => {
-                        self.status = None;
+                        self.clear_status();
                         if self.mode == Mode::Setup {
                             self.screen = Screen::Done;
                         } else {
                             let (form, _) = load_form();
                             self.form = form;
-                            self.status = Some((false, "已更新。".into()));
+                            self.set_status(false, "已更新。".into());
                             self.screen = Screen::Settings;
                         }
                     }
-                    Err(e) => self.status = Some((true, e)),
+                    Err(e) => self.set_status(true, e),
                 }
             }
             let back = if self.mode == Mode::Setup { "取消" } else { "返回" };
@@ -605,19 +640,20 @@ impl App {
         }
 
         ui.add_space(8.0);
-        self.status_line(ui);
         ui.horizontal(|ui| {
+            ui.set_min_height(ui.spacing().interact_size.y);
             if self.settings_tab != SettingsTab::History && ui.button("保存").clicked() {
-                self.status = Some(match self.save_settings() {
-                    Ok(()) => (false, "已保存。".into()),
-                    Err(e) => (true, e),
-                });
+                match self.save_settings() {
+                    Ok(()) => self.set_status(false, "已保存。".into()),
+                    Err(e) => self.set_status(true, e),
+                }
             }
             if ui.button("打开配置文件").clicked() {
                 if let Err(e) = open_config_file() {
-                    self.status = Some((true, e));
+                    self.set_status(true, e);
                 }
             }
+            self.status_line(ui);
         });
     }
 
@@ -643,12 +679,9 @@ impl App {
                     match clip::api_set_paused(!paused) {
                         Ok(()) => {
                             self.paused = Some(!paused);
-                            self.status = Some((
-                                false,
-                                if paused { "已继续。".into() } else { "已暂停。".into() },
-                            ));
+                            self.set_status(false, if paused { "已继续。".into() } else { "已暂停。".into() });
                         }
-                        Err(e) => self.status = Some((true, e)),
+                        Err(e) => self.set_status(true, e),
                     }
                 }
             });
@@ -672,7 +705,7 @@ impl App {
                 }
             }
             if ui.button("修改边缘…").clicked() {
-                self.status = None;
+                self.clear_status();
                 self.start_scan(ui.ctx());
             }
         });
@@ -724,9 +757,9 @@ impl App {
                                 self.was_discovering = true;
                                 self.discovering = true;
                                 self.discover_left = self.discover_secs as u64;
-                                self.status = Some((false, format!("正在查找，约 {} 秒…", self.discover_secs)));
+                                self.set_status(false, format!("正在查找，约 {} 秒…", self.discover_secs));
                             }
-                            Err(e) => self.status = Some((true, e)),
+                            Err(e) => self.set_status(true, e),
                         }
                     }
                     if ui.button("清除").clicked() {
@@ -734,9 +767,9 @@ impl App {
                             Ok(()) => {
                                 let _ = config::set_peer_options(&self.form.group, &[]);
                                 self.peer_list.clear();
-                                self.status = Some((false, "已清除已保存的设备。".into()));
+                                self.set_status(false, "已清除已保存的设备。".into());
                             }
-                            Err(e) => self.status = Some((true, e)),
+                            Err(e) => self.set_status(true, e),
                         }
                     }
                 });
@@ -786,6 +819,7 @@ impl eframe::App for App {
             self.start_scan(ui.ctx());
         }
         self.poll_scan();
+        self.expire_status(ui.ctx());
         if self.mode != Mode::Setup {
             self.apply_tab_request();
         }
