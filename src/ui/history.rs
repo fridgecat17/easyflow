@@ -235,6 +235,7 @@ impl HistoryPanel {
                                     let resp = ui.add(
                                         egui::Label::new(RichText::new(&title).strong())
                                             .truncate()
+                                            .show_tooltip_when_elided(false)
                                             .sense(if is_image {
                                                 egui::Sense::hover()
                                             } else {
