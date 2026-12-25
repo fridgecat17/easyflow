@@ -143,8 +143,6 @@ pub fn autostart_enabled() -> bool {
 }
 
 /// 只增删 LaunchAgent 文件，下次登录生效；不会在这里立刻再启动一个实例。
-pub fn ensure_lan_firewall() {}
-
 pub fn autostart(enable: bool) -> Result<(), String> {
     use std::process::Command;
     let plist = plist_path()?;
