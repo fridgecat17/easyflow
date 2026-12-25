@@ -218,7 +218,10 @@ impl ClipHub {
         let relay = self.relay.lock().unwrap().clone();
         if let Some(r) = relay {
             if let Err(e) = r.send_clip(&packet) {
-                crate::note!("经中转发送剪切板失败: {e}");
+                // 中转线程已经在记断开 / 重试，这里不再重复「未连接」
+                if e != "中转未连接" {
+                    crate::note!("经中转发送剪切板失败: {e}");
+                }
             }
         } else if ips.is_empty() {
             crate::note!("剪切板同步：还不知道对方地址，且未配置中转");

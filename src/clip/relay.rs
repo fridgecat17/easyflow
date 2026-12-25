@@ -23,6 +23,8 @@ pub struct RelayLink {
     connected: AtomicBool,
     /// 当前房间里的通道号（含本机）
     channels: Mutex<Vec<u8>>,
+    /// 上次已经写过的中转失败原因；相同原因不重复写
+    fail_logged: Mutex<Option<String>>,
 }
 
 impl RelayLink {
@@ -40,6 +42,7 @@ impl RelayLink {
             stream: Mutex::new(None),
             connected: AtomicBool::new(false),
             channels: Mutex::new(Vec::new()),
+            fail_logged: Mutex::new(None),
         });
         let c = link.clone();
         thread::spawn(move || c.run(ssh_host, token, port, group, channel, on_clip));
@@ -91,7 +94,7 @@ impl RelayLink {
         while !self.stop.load(Ordering::Relaxed) {
             if let Err(e) = self.session(&ssh_host, &token, port, &group, channel, &on_clip) {
                 if !self.stop.load(Ordering::Relaxed) {
-                    crate::note!("剪切板中转断开，将重试: {e}");
+                    self.note_session_fail(&e);
                 }
             }
             if self.stop.load(Ordering::Relaxed) {
@@ -119,6 +122,7 @@ impl RelayLink {
         let reader = stream.try_clone().map_err(|e| e.to_string())?;
         *self.stream.lock().unwrap() = Some(stream);
         self.connected.store(true, Ordering::Relaxed);
+        self.note_session_ok();
         self.channels.lock().unwrap().clear();
 
         let mut reader = reader;
@@ -213,6 +217,28 @@ impl RelayLink {
         let _ = port;
         Ok(())
     }
+
+    fn note_session_fail(&self, err: &str) {
+        let mut slot = self.fail_logged.lock().unwrap();
+        if !retry_log_changed(slot.as_deref(), err) {
+            return;
+        }
+        *slot = Some(err.to_string());
+        drop(slot);
+        crate::note!("剪切板中转断开，将重试: {err}");
+    }
+
+    fn note_session_ok(&self) {
+        let mut slot = self.fail_logged.lock().unwrap();
+        if slot.take().is_some() {
+            drop(slot);
+            crate::note!("剪切板中转已重新连上");
+        }
+    }
+}
+
+fn retry_log_changed(last: Option<&str>, err: &str) -> bool {
+    last != Some(err)
 }
 
 fn handshake(stream: &mut TcpStream, token: &str, group: &str, channel: u8) -> Result<(), String> {
@@ -283,7 +309,7 @@ fn parse_presence(payload: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_presence;
+    use super::{parse_presence, retry_log_changed};
 
     #[test]
     fn parse_presence_channels() {
@@ -291,5 +317,12 @@ mod tests {
         assert_eq!(parse_presence(b"2, 1, 2"), vec![2, 1]);
         assert_eq!(parse_presence(b"?"), Vec::<u8>::new());
         assert_eq!(parse_presence(b""), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn same_retry_error_is_logged_once() {
+        assert!(retry_log_changed(None, "Connection refused"));
+        assert!(!retry_log_changed(Some("Connection refused"), "Connection refused"));
+        assert!(retry_log_changed(Some("Connection refused"), "failed to fill whole buffer"));
     }
 }

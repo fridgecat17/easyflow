@@ -9,21 +9,26 @@ use hidapi::HidApi;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// 发现设备并切换到指定通道，打印结果
-pub fn do_switch(api: &mut HidApi, ch: u8, only: &[String], verbose: bool) {
+/// 发现设备并切换到指定通道，返回结果说明
+fn switch_msg(api: &mut HidApi, ch: u8, only: &[String], verbose: bool) -> String {
     let eps = hidpp::discover(api, verbose);
     let (sent, skipped) = hidpp::switch(&eps, ch, only);
     if sent.is_empty() {
         if eps.is_empty() {
-            crate::note!("没有找到设备（鼠标可能不在这台电脑上）");
+            "没有找到设备（鼠标可能不在这台电脑上）".into()
         } else if skipped > 0 {
-            crate::note!("设备已在通道 {ch}，或没有这个通道，无需切换");
+            format!("设备已在通道 {ch}，或没有这个通道，无需切换")
         } else {
-            crate::note!("没有匹配 only 过滤条件的设备");
+            "没有匹配 only 过滤条件的设备".into()
         }
     } else {
-        crate::note!("已切换到通道 {ch}: {}", sent.join(", "));
+        format!("已切换到通道 {ch}: {}", sent.join(", "))
     }
+}
+
+/// 发现设备并切换到指定通道，打印结果
+pub fn do_switch(api: &mut HidApi, ch: u8, only: &[String], verbose: bool) {
+    crate::note!("{}", switch_msg(api, ch, only, verbose));
 }
 
 /// 光标是否贴在某条已配置的边缘上
@@ -183,9 +188,9 @@ impl Watcher {
         let hit = platform::cursor().and_then(|(x, y)| zone(&self.cfg, x, y));
         if let Some((edge, ch, forced)) = self.step(hit, Instant::now()) {
             let how = if forced { "（强制）" } else { "" };
-            crate::note!("光标贴住 {} 边 -> 切换到通道 {ch}{how}", edge.name());
             self.push_clipboard(ch);
-            do_switch(&mut self.api, ch, &self.cfg.only, self.verbose);
+            let result = switch_msg(&mut self.api, ch, &self.cfg.only, self.verbose);
+            crate::note!("光标贴住 {} 边{how} -> {result}", edge.name());
         }
     }
 
