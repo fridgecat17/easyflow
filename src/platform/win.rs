@@ -14,6 +14,15 @@ extern "system" {
     fn GetCursorPos(p: *mut Point) -> i32;
     fn GetSystemMetrics(i: i32) -> i32;
     fn SetProcessDPIAware() -> i32;
+    fn OpenInputDesktop(flags: u32, inherit: i32, access: u32) -> *mut c_void;
+    fn CloseDesktop(desk: *mut c_void) -> i32;
+    fn GetUserObjectInformationW(
+        obj: *mut c_void,
+        index: i32,
+        info: *mut c_void,
+        len: u32,
+        needed: *mut u32,
+    ) -> i32;
 }
 #[link(name = "kernel32")]
 extern "system" {
@@ -84,6 +93,35 @@ pub fn cursor() -> Option<(i32, i32)> {
         Some((p.x, p.y))
     } else {
         None // 锁屏 / UAC 安全桌面时会失败
+    }
+}
+
+/// 当前是否处于锁屏 / 安全桌面（输入桌面不是 `Default`）
+pub fn is_locked() -> bool {
+    const DESKTOP_READOBJECTS: u32 = 0x0001;
+    const UOI_NAME: i32 = 2;
+    unsafe {
+        let desk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if desk.is_null() {
+            // 锁屏/安全桌面下无权限打开输入桌面时通常会返回 NULL
+            return GetCursorPos(&mut Point { x: 0, y: 0 }) == 0;
+        }
+        let mut buf = [0u16; 64];
+        let mut needed = 0u32;
+        let ok = GetUserObjectInformationW(
+            desk,
+            UOI_NAME,
+            buf.as_mut_ptr() as *mut c_void,
+            (buf.len() * 2) as u32,
+            &mut needed,
+        );
+        CloseDesktop(desk);
+        if ok == 0 {
+            return false;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let name = String::from_utf16_lossy(&buf[..len]);
+        !name.eq_ignore_ascii_case("Default")
     }
 }
 

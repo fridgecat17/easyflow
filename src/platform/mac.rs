@@ -28,10 +28,16 @@ extern "C" {
     fn CGEventGetLocation(e: *mut c_void) -> CGPoint;
     fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
     fn CGDisplayBounds(d: u32) -> CGRect;
+    fn CGSessionCopyCurrentDictionary() -> *const c_void;
 }
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(cf: *const c_void);
+    fn CFStringCreateWithCString(alloc: *const c_void, cstr: *const i8, enc: u32) -> *const c_void;
+    fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+    fn CFBooleanGetValue(b: *const c_void) -> u8;
+    fn CFGetTypeID(cf: *const c_void) -> usize;
+    fn CFBooleanGetTypeID() -> usize;
 }
 
 pub fn init() {}
@@ -47,6 +53,31 @@ pub fn cursor() -> Option<(i32, i32)> {
         let p = CGEventGetLocation(e);
         CFRelease(e);
         Some((p.x.round() as i32, p.y.round() as i32))
+    }
+}
+
+/// 当前是否处于锁屏状态（读取 `CGSSessionScreenIsLocked`）
+pub fn is_locked() -> bool {
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    unsafe {
+        let dict = CGSessionCopyCurrentDictionary();
+        if dict.is_null() {
+            return false;
+        }
+        let key = CFStringCreateWithCString(
+            std::ptr::null(),
+            b"CGSSessionScreenIsLocked\0".as_ptr() as *const i8,
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        let locked = if key.is_null() {
+            false
+        } else {
+            let val = CFDictionaryGetValue(dict, key);
+            CFRelease(key);
+            !val.is_null() && CFGetTypeID(val) == CFBooleanGetTypeID() && CFBooleanGetValue(val) != 0
+        };
+        CFRelease(dict);
+        locked
     }
 }
 

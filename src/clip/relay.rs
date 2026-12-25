@@ -14,6 +14,8 @@ const KIND_PING: u8 = 2;
 const KIND_PRESENCE: u8 = 3;
 const MAX_FRAME: usize = 8 * 1024 * 1024 + 64;
 const PING_INTERVAL: Duration = Duration::from_secs(30);
+const LOCK_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const FLAG_LOCKED: u8 = 0x01;
 
 pub struct RelayLink {
     stop: AtomicBool,
@@ -23,6 +25,8 @@ pub struct RelayLink {
     connected: AtomicBool,
     /// 当前房间里的通道号（含本机）
     channels: Mutex<Vec<u8>>,
+    /// 当前房间里处于锁屏状态的通道号
+    locked_channels: Mutex<Vec<u8>>,
     /// 上次已经写过的中转失败原因；相同原因不重复写
     fail_logged: Mutex<Option<String>>,
 }
@@ -42,6 +46,7 @@ impl RelayLink {
             stream: Mutex::new(None),
             connected: AtomicBool::new(false),
             channels: Mutex::new(Vec::new()),
+            locked_channels: Mutex::new(Vec::new()),
             fail_logged: Mutex::new(None),
         });
         let c = link.clone();
@@ -66,9 +71,14 @@ impl RelayLink {
         self.channels.lock().unwrap().clone()
     }
 
+    pub fn locked_channels(&self) -> Vec<u8> {
+        self.locked_channels.lock().unwrap().clone()
+    }
+
     fn mark_down(&self) {
         self.connected.store(false, Ordering::Relaxed);
         self.channels.lock().unwrap().clear();
+        self.locked_channels.lock().unwrap().clear();
         if let Some(s) = self.stream.lock().unwrap().take() {
             let _ = s.shutdown(Shutdown::Both);
         }
@@ -124,24 +134,42 @@ impl RelayLink {
         self.connected.store(true, Ordering::Relaxed);
         self.note_session_ok();
         self.channels.lock().unwrap().clear();
+        self.locked_channels.lock().unwrap().clear();
+
+        // 连接建立后立刻上报一次当前锁屏状态
+        let initial_locked = crate::platform::is_locked();
+        if let Some(s) = self.stream.lock().unwrap().as_mut() {
+            let _ = write_frame(s, KIND_PING, &[if initial_locked { FLAG_LOCKED } else { 0 }]);
+        }
 
         let mut reader = reader;
         let result = thread::scope(|s| {
             let (stop_tx, stop_rx) = mpsc::channel::<()>();
-            s.spawn(move || loop {
-                match stop_rx.recv_timeout(PING_INTERVAL) {
-                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if self.stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let res = match self.stream.lock().unwrap().as_mut() {
-                            Some(stream) => write_frame(stream, KIND_PING, b""),
-                            None => break,
-                        };
-                        if res.is_err() {
-                            self.mark_down();
-                            break;
+            s.spawn(move || {
+                let mut last_locked = initial_locked;
+                let mut last_ping = std::time::Instant::now();
+                loop {
+                    match stop_rx.recv_timeout(LOCK_POLL_INTERVAL) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if self.stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let locked = crate::platform::is_locked();
+                            if locked == last_locked && last_ping.elapsed() < PING_INTERVAL {
+                                continue;
+                            }
+                            let payload = [if locked { FLAG_LOCKED } else { 0 }];
+                            let res = match self.stream.lock().unwrap().as_mut() {
+                                Some(stream) => write_frame(stream, KIND_PING, &payload),
+                                None => break,
+                            };
+                            if res.is_err() {
+                                self.mark_down();
+                                break;
+                            }
+                            last_locked = locked;
+                            last_ping = std::time::Instant::now();
                         }
                     }
                 }
@@ -154,7 +182,9 @@ impl RelayLink {
                     Ok((KIND_PING, _)) => {}
                     Ok((KIND_CLIP, payload)) => on_clip(payload),
                     Ok((KIND_PRESENCE, payload)) => {
-                        *self.channels.lock().unwrap() = parse_presence(&payload);
+                        let (chans, locked) = parse_presence(&payload);
+                        *self.channels.lock().unwrap() = chans;
+                        *self.locked_channels.lock().unwrap() = locked;
                     }
                     Ok(_) => break Err("未知中转帧".into()),
                     Err(e) => break Err(e),
@@ -292,19 +322,29 @@ fn read_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), String> {
     Ok((kind, payload))
 }
 
-fn parse_presence(payload: &[u8]) -> Vec<u8> {
+/// 解析在场列表：`"1,2:locked"` -> `(online: [1, 2], locked: [2])`
+fn parse_presence(payload: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let Ok(text) = std::str::from_utf8(payload) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    let mut out = Vec::new();
+    let mut online = Vec::new();
+    let mut locked = Vec::new();
     for part in text.split(',') {
-        if let Ok(n) = part.trim().parse::<u8>() {
-            if n != 0 && !out.contains(&n) {
-                out.push(n);
+        let part = part.trim();
+        let (ch_str, is_locked) = match part.split_once(':') {
+            Some((c, tag)) => (c.trim(), tag.trim() == "locked"),
+            None => (part, false),
+        };
+        if let Ok(n) = ch_str.parse::<u8>() {
+            if n != 0 && !online.contains(&n) {
+                online.push(n);
+            }
+            if n != 0 && is_locked && !locked.contains(&n) {
+                locked.push(n);
             }
         }
     }
-    out
+    (online, locked)
 }
 
 #[cfg(test)]
@@ -313,10 +353,12 @@ mod tests {
 
     #[test]
     fn parse_presence_channels() {
-        assert_eq!(parse_presence(b"1,2"), vec![1, 2]);
-        assert_eq!(parse_presence(b"2, 1, 2"), vec![2, 1]);
-        assert_eq!(parse_presence(b"?"), Vec::<u8>::new());
-        assert_eq!(parse_presence(b""), Vec::<u8>::new());
+        assert_eq!(parse_presence(b"1,2"), (vec![1, 2], Vec::<u8>::new()));
+        assert_eq!(parse_presence(b"2, 1, 2"), (vec![2, 1], Vec::<u8>::new()));
+        assert_eq!(parse_presence(b"1,2:locked"), (vec![1, 2], vec![2]));
+        assert_eq!(parse_presence(b"1:locked, 2, 1:locked"), (vec![1, 2], vec![1]));
+        assert_eq!(parse_presence(b"?"), (Vec::<u8>::new(), Vec::<u8>::new()));
+        assert_eq!(parse_presence(b""), (Vec::<u8>::new(), Vec::<u8>::new()));
     }
 
     #[test]

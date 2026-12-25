@@ -279,6 +279,7 @@ impl App {
         self.relay_status_line(ui);
 
         let relay_peers = self.relay_peer_channels();
+        let relay_locked: Vec<u8> = self.relay.as_ref().map(|r| r.locked.clone()).unwrap_or_default();
         let mut listed = Vec::new();
         if self.peer_list.is_empty() && relay_peers.is_empty() {
             ui.label(RichText::new("还没有设备。两边填相同分组名后点「查找设备」。").weak());
@@ -295,15 +296,19 @@ impl App {
                 };
                 let name = p.host.as_deref().unwrap_or("");
                 let relay_hit = self.peer_on_relay(p, &relay_peers);
+                let is_relay_locked = relay_hit && shown != 0 && relay_locked.contains(&shown);
+                let is_locked = if p.online { p.locked } else { is_relay_locked };
                 // 局域网 IP 只在心跳还在时才是对方当前地址；中继在线时旁边的旧地址会误导
+                let lan_tag = if p.locked { "局域网在线（已锁屏）" } else { "局域网在线" };
+                let relay_tag = if is_relay_locked { "中继在线（已锁屏）" } else { "中继在线" };
                 let mut line = if p.online {
                     if name.is_empty() {
-                        format!("{ch}  ·  {}  ·  局域网在线", p.ip)
+                        format!("{ch}  ·  {}  ·  {lan_tag}", p.ip)
                     } else {
-                        format!("{ch}  ·  {}  ·  {}  ·  局域网在线", p.ip, name)
+                        format!("{ch}  ·  {}  ·  {}  ·  {lan_tag}", p.ip, name)
                     }
                 } else if relay_hit {
-                    format!("{ch}  ·  中继在线")
+                    format!("{ch}  ·  {relay_tag}")
                 } else if name.is_empty() {
                     format!("{ch}  ·  {}  ·  离线", p.ip)
                 } else {
@@ -312,14 +317,23 @@ impl App {
                 if shown == 0 && relay_hit {
                     line.push_str("  ·  已对上中继");
                 }
-                let color = if p.online || relay_hit { GREEN } else { Color32::from_rgb(140, 140, 140) };
+                let color = if (p.online || relay_hit) && is_locked {
+                    Color32::from_rgb(200, 140, 40)
+                } else if p.online || relay_hit {
+                    GREEN
+                } else {
+                    Color32::from_rgb(140, 140, 140)
+                };
                 ui.label(RichText::new(line).color(color));
             }
             for ch in &relay_peers {
                 if listed.contains(ch) {
                     continue;
                 }
-                ui.label(RichText::new(format!("通道 {ch}  ·  中继在线")).color(GREEN));
+                let locked = relay_locked.contains(ch);
+                let tag = if locked { "中继在线（已锁屏）" } else { "中继在线" };
+                let color = if locked { Color32::from_rgb(200, 140, 40) } else { GREEN };
+                ui.label(RichText::new(format!("通道 {ch}  ·  {tag}")).color(color));
             }
         }
         ui.ctx().request_repaint_after(Duration::from_millis(500));

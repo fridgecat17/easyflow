@@ -22,6 +22,7 @@ pub struct RelayStatus {
     pub connected: bool,
     pub self_ch: u8,
     pub channels: Vec<u8>,
+    pub locked: Vec<u8>,
 }
 
 fn api_line(cmd: &str) -> Result<String, String> {
@@ -90,6 +91,14 @@ pub fn api_relay() -> Result<RelayStatus, String> {
                 if let Ok(n) = part.trim().parse::<u8>() {
                     if n != 0 && !st.channels.contains(&n) {
                         st.channels.push(n);
+                    }
+                }
+            }
+        } else if let Some(v) = line.strip_prefix("locked") {
+            for part in v.trim().split(',') {
+                if let Ok(n) = part.trim().parse::<u8>() {
+                    if n != 0 && !st.locked.contains(&n) {
+                        st.locked.push(n);
                     }
                 }
             }

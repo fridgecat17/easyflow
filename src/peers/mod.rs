@@ -17,8 +17,9 @@ const PORT: u16 = 47653;
 /// 设置窗口本机控制（只绑 127.0.0.1）
 pub const CTRL_PORT: u16 = 47656;
 const MAGIC: &[u8; 9] = b"EASYFLOW2";
-/// 包长度：魔数 9 + 分组 8 + 通道 1 + 实例号 8
+/// 包长度：魔数 9 + 分组 8 + 通道 1 + 实例号 8（+ 可选标志位 1）
 const LEN: usize = 26;
+const FLAG_LOCKED: u8 = 0x01;
 const BEAT: Duration = Duration::from_secs(2);
 const ALIVE: Duration = Duration::from_secs(6);
 const RESOLVE: Duration = Duration::from_secs(30);
@@ -43,17 +44,19 @@ pub struct FoundPeer {
     /// 若配置里有主机名且能解析到该 IP，带上名字
     pub host: Option<String>,
     pub online: bool,
+    pub locked: bool,
 }
 
 struct Slot {
     seen: Option<Instant>,
     addr: Option<SocketAddr>,
     host: Option<String>,
+    locked: bool,
 }
 
 impl Default for Slot {
     fn default() -> Self {
-        Slot { seen: None, addr: None, host: None }
+        Slot { seen: None, addr: None, host: None, locked: false }
     }
 }
 
@@ -162,6 +165,13 @@ impl Peers {
         slots.get(ch as usize).is_some_and(|s| s.seen.is_some_and(|t| t.elapsed() < ALIVE))
     }
 
+    pub fn is_locked(&self, ch: u8) -> bool {
+        let slots = self.slots.lock().unwrap();
+        slots
+            .get(ch as usize)
+            .is_some_and(|s| s.locked && s.seen.is_some_and(|t| t.elapsed() < ALIVE))
+    }
+
     pub fn addr_of(&self, ch: u8) -> Option<SocketAddr> {
         self.slots.lock().unwrap().get(ch as usize).and_then(|s| s.addr)
     }
@@ -225,6 +235,7 @@ impl Peers {
                 ip: addr.ip(),
                 host: s.host.clone(),
                 online,
+                locked: online && s.locked,
             });
         }
         drop(slots);
@@ -241,6 +252,7 @@ impl Peers {
                     ip,
                     host: host_label(&h),
                     online: false,
+                    locked: false,
                 });
             }
         }
@@ -314,13 +326,14 @@ impl Peers {
                 }
             }
             if let Ok((n, src)) = sock.recv_from(&mut buf) {
-                if n == LEN && &buf[..9] == MAGIC {
+                if (n == LEN || n == LEN + 1) && &buf[..9] == MAGIC {
                     let group = u64::from_be_bytes(buf[9..17].try_into().unwrap());
                     let ch = buf[17];
                     let from = u64::from_be_bytes(buf[18..26].try_into().unwrap());
+                    let locked = n == LEN + 1 && (buf[LEN] & FLAG_LOCKED) != 0;
                     let my_group = self.settings.lock().unwrap().group;
                     if from != id && group == my_group && (1..=9).contains(&ch) {
-                        self.note_peer(ch, src);
+                        self.note_peer(ch, src, locked);
                         // 被查到时单播回一声，对方查找中就能记下我们的 IP
                         self.maybe_reply(&sock, id, src);
                     }
@@ -331,15 +344,17 @@ impl Peers {
 
     fn make_packet(&self, id: u64, me: u8) -> Vec<u8> {
         let group = self.settings.lock().unwrap().group;
-        let mut pkt = Vec::with_capacity(LEN);
+        let flags = if crate::platform::is_locked() { FLAG_LOCKED } else { 0 };
+        let mut pkt = Vec::with_capacity(LEN + 1);
         pkt.extend_from_slice(MAGIC);
         pkt.extend_from_slice(&group.to_be_bytes());
         pkt.push(me);
         pkt.extend_from_slice(&id.to_be_bytes());
+        pkt.push(flags);
         pkt
     }
 
-    fn note_peer(&self, ch: u8, src: SocketAddr) {
+    fn note_peer(&self, ch: u8, src: SocketAddr, locked: bool) {
         let host = {
             let hosts = self.settings.lock().unwrap().hosts.clone();
             hosts.into_iter().find(|h| resolve_host(h, self.port).iter().any(|a| a.ip() == src.ip())).and_then(|h| host_label(&h))
@@ -349,6 +364,7 @@ impl Peers {
             let s = &mut slots[ch as usize];
             s.seen = Some(Instant::now());
             s.addr = Some(src);
+            s.locked = locked;
             if host.is_some() {
                 s.host = host;
             }
@@ -407,7 +423,8 @@ impl Peers {
             for p in peers {
                 let host = p.host.as_deref().unwrap_or("");
                 let on = if p.online { "1" } else { "0" };
-                out.push_str(&format!("{}\t{}\t{}\t{}\n", p.channel, p.ip, host, on));
+                let lk = if p.locked { "1" } else { "0" };
+                out.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", p.channel, p.ip, host, on, lk));
             }
             stream.write_all(out.as_bytes()).map_err(|e| e.to_string())?;
         } else if let Some(rest) = cmd.strip_prefix("DISCOVER ") {
@@ -597,7 +614,7 @@ mod tests {
         listener.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
         let mut buf = [0u8; 64];
         let (n, _) = listener.recv_from(&mut buf).expect("应发给已知地址");
-        assert_eq!(n, LEN);
+        assert_eq!(n, LEN + 1);
         assert_eq!(buf[17], 2);
     }
 

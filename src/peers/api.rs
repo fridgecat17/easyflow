@@ -75,7 +75,8 @@ pub fn api_list() -> Result<Vec<FoundPeer>, String> {
         let ip: IpAddr = p.next().ok_or("列表不完整")?.parse().map_err(|e| format!("{e}"))?;
         let host = p.next().filter(|s| !s.is_empty()).map(str::to_string);
         let online = p.next() == Some("1");
-        out.push(FoundPeer { channel: ch, ip, host, online });
+        let locked = p.next() == Some("1");
+        out.push(FoundPeer { channel: ch, ip, host, online, locked });
     }
     Ok(out)
 }

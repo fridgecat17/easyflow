@@ -349,17 +349,32 @@ impl ClipHub {
         Ok(())
     }
 
+    /// 查询指定通道在中继房间里的状态：`(在线, 已锁屏)`
+    pub fn relay_channel_state(&self, ch: u8) -> (bool, bool) {
+        let Some(r) = self.relay.lock().unwrap().clone() else {
+            return (false, false);
+        };
+        if !r.connected() {
+            return (false, false);
+        }
+        let online = r.channels().contains(&ch);
+        let locked = online && r.locked_channels().contains(&ch);
+        (online, locked)
+    }
+
     fn relay_status_text(&self) -> String {
         let self_ch = self.self_ch.load(Ordering::Relaxed);
         let relay = self.relay.lock().unwrap().clone();
         match relay {
-            None => format!("OK\nconfigured 0\nconnected 0\nself {self_ch}\nchannels\n"),
+            None => format!("OK\nconfigured 0\nconnected 0\nself {self_ch}\nchannels\nlocked\n"),
             Some(r) => {
                 let chans: Vec<String> = r.channels().into_iter().map(|c| c.to_string()).collect();
+                let locked: Vec<String> = r.locked_channels().into_iter().map(|c| c.to_string()).collect();
                 format!(
-                    "OK\nconfigured 1\nconnected {}\nself {self_ch}\nchannels {}\n",
+                    "OK\nconfigured 1\nconnected {}\nself {self_ch}\nchannels {}\nlocked {}\n",
                     if r.connected() { 1 } else { 0 },
-                    chans.join(",")
+                    chans.join(","),
+                    locked.join(",")
                 )
             }
         }

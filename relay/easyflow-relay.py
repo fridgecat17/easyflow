@@ -40,6 +40,7 @@ class Client:
         self.sock = sock
         self.group = group
         self.channel = channel
+        self.locked = False
         self.wlock = threading.Lock()
 
     def send_frame(self, kind: int, payload: bytes) -> None:
@@ -102,8 +103,13 @@ def peers_of(client: Client) -> list[Client]:
 
 def room_channels(group: str) -> bytes:
     with _lock:
-        chans = sorted({c.channel for c in _rooms.get(group, []) if c.channel})
-    return ",".join(chans).encode("utf-8")
+        # 同一通道以最新连接的锁屏状态为准（join_room 已保证去重）
+        state: dict[str, bool] = {}
+        for c in _rooms.get(group, []):
+            if c.channel:
+                state[c.channel] = c.locked
+    parts = [f"{ch}:locked" if locked else ch for ch, locked in sorted(state.items())]
+    return ",".join(parts).encode("utf-8")
 
 
 def broadcast_presence(group: str) -> None:
@@ -149,6 +155,12 @@ class Handler(socketserver.BaseRequestHandler):
                     break
                 payload = read_exact(sock, n) if n else b""
                 if kind == KIND_PING:
+                    # 兼容旧版空 payload；新版带 1 字节锁屏标志（0/1）
+                    if n >= 1:
+                        locked = bool(payload[0] & 0x01)
+                        if locked != client.locked:
+                            client.locked = locked
+                            broadcast_presence(client.group)
                     client.send_frame(KIND_PING, b"")
                     continue
                 if kind != KIND_CLIP:

@@ -46,9 +46,18 @@ fn zone(cfg: &Config, x: i32, y: i32) -> Option<(Edge, u8)> {
 /// 弹出系统提示（标题, 内容）。图形界面模式由界面层提供；命令行模式只打印。
 pub type Notifier = Box<dyn Fn(&str, &str)>;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TargetState {
+    Ready,
+    Offline,
+    Locked,
+}
+
 pub struct Watcher {
     pub cfg: Config,
     pub api: HidApi,
+    /// 弹出系统提示（标题, 内容）。图形界面模式由界面层提供；命令行模式只打印。
+    #[allow(dead_code)]
     pub notifier: Option<Notifier>,
     verbose: bool,
     /// 触发后必须先离开边缘才会再次触发
@@ -150,6 +159,7 @@ impl Watcher {
         }
     }
 
+    #[allow(dead_code)]
     fn say(&self, text: &str) {
         crate::note!("{text}");
         if let Some(n) = &self.notifier {
@@ -157,12 +167,33 @@ impl Watcher {
         }
     }
 
-    /// 目标通道的电脑是否可以切过去
-    fn target_online(&self, ch: u8) -> bool {
-        match (&self.peers, self.cfg.peer_check) {
-            (Some(p), true) => p.is_online(ch),
-            _ => true,
+    /// 目标通道的电脑是否可以切过去（优先局域网心跳，离线时参考中继在场状态）
+    fn target_state(&self, ch: u8) -> TargetState {
+        if !self.cfg.peer_check {
+            return TargetState::Ready;
         }
+        let Some(p) = &self.peers else {
+            return TargetState::Ready;
+        };
+        if p.is_online(ch) {
+            return if p.is_locked(ch) {
+                TargetState::Locked
+            } else {
+                TargetState::Ready
+            };
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(c) = &self.clip {
+            let (online, locked) = c.relay_channel_state(ch);
+            if online {
+                return if locked {
+                    TargetState::Locked
+                } else {
+                    TargetState::Ready
+                };
+            }
+        }
+        TargetState::Offline
     }
 
     /// 配置里没写 self_channel 时，从鼠标当前所在的通道自动识别（此时鼠标一定连在这台电脑上）
@@ -254,17 +285,23 @@ impl Watcher {
         }
 
         let mut forced = false;
-        if !self.target_online(ch) {
+        let state = self.target_state(ch);
+        if state != TargetState::Ready {
             if !self.cfg.force_switch {
-                self.say(&format!(
-                    "通道 {ch} 的电脑没有响应（可能睡眠、关机或没运行 easyflow），已取消切换。"
-                ));
-                self.armed = false; // 离开边缘前不再提示
+                let msg = match state {
+                    TargetState::Locked => format!("通道 {ch} 的电脑已锁屏，已取消切换。"),
+                    TargetState::Offline => format!(
+                        "通道 {ch} 的电脑没有响应（可能睡眠、关机或没运行 easyflow），已取消切换。"
+                    ),
+                    TargetState::Ready => unreachable!(),
+                };
+                crate::note!("{msg}");
+                self.armed = false; // 离开边缘前不再重复记录
                 self.held = None;
                 self.quiet_until = now + self.cfg.cooldown;
                 return None;
             }
-            // 对方没响应：不弹窗，继续贴住边缘到时间就强制切换
+            // 对方没响应或已锁屏：不弹窗，继续贴住边缘到时间就强制切换
             let hold = self.cfg.force_hold;
             let wait_since = *self.force_since.get_or_insert(now);
             if now.saturating_duration_since(wait_since) < hold {
@@ -366,19 +403,18 @@ mod tests {
         assert_eq!(w.step(LEFT, t0 + MS(5500)), Some((Edge::Left, 1, true)));
         drop(w);
 
-        // 4. 对方不在线 + 关闭强制：只提示，永远切不过去
+        // 4. 对方不在线 + 关闭强制：静默取消，不弹窗，永远切不过去
         let (mut w, log) = watcher("force_switch = false");
         with_peers(&mut w, 47722);
         w.step(LEFT, t0);
         assert_eq!(w.step(LEFT, t0 + MS(300)), None);
-        assert!(log.borrow()[0].contains("已取消"));
+        assert!(log.borrow().is_empty(), "静默取消不应弹窗");
         assert_eq!(w.step(LEFT, t0 + MS(10_000)), None, "贴再久也不切");
-        assert_eq!(log.borrow().len(), 1, "不重复提示");
-        // 离开再回来，会再提示一次，仍然不切
+        // 离开再回来，仍然静默不切
         assert_eq!(w.step(None, t0 + MS(11_000)), None);
         w.step(LEFT, t0 + MS(12_000));
         assert_eq!(w.step(LEFT, t0 + MS(12_300)), None);
-        assert_eq!(log.borrow().len(), 2);
+        assert!(log.borrow().is_empty());
         drop(w);
 
         // 5. 对方在线（收到了心跳）：正常切，不提示
@@ -412,5 +448,25 @@ mod tests {
         w.peers = None;
         w.step(LEFT, t0);
         assert_eq!(w.step(LEFT, t0 + MS(300)), Some((Edge::Left, 1, false)));
+        drop(w);
+
+        // 8. 对方在线但已锁屏 + 关闭强制：静默取消切换
+        let (mut w, log) = watcher("force_switch = false");
+        with_peers(&mut w, 47725);
+        let mut locked_pkt = pkt.clone();
+        locked_pkt.push(0x01); // FLAG_LOCKED
+        sender.send_to(&locked_pkt, "127.0.0.1:47725").unwrap();
+        std::thread::sleep(MS(900));
+        w.step(LEFT, t0);
+        assert_eq!(w.step(LEFT, t0 + MS(300)), None);
+        assert!(log.borrow().is_empty(), "锁屏拦截应静默，不弹窗");
+        // 对方解锁后（不再带 FLAG_LOCKED）：立刻恢复正常切换
+        let mut unlocked_pkt = pkt.clone();
+        unlocked_pkt.push(0x00);
+        sender.send_to(&unlocked_pkt, "127.0.0.1:47725").unwrap();
+        std::thread::sleep(MS(900));
+        assert_eq!(w.step(None, t0 + MS(400)), None);
+        w.step(LEFT, t0 + MS(2000));
+        assert_eq!(w.step(LEFT, t0 + MS(2300)), Some((Edge::Left, 1, false)));
     }
 }
